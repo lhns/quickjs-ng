@@ -1329,6 +1329,10 @@ typedef int JSLazyStoreFunc(JSContext *ctx, void *opaque, const uint8_t *blob, s
                             JSLazySource *src);
 JS_EXTERN void JS_SetLazyCompile(JSRuntime *rt, JSLazyStoreFunc *store, void *opaque,
                                  int write_flags);
+/* JS_ResolveModule() for a module read lazily: on failure the module stays, marked failed
+   (importing it throws the error), and no other module is freed: a module whose read or
+   resolution is in progress may already be held by others. */
+JS_EXTERN int JS_ResolveModuleLazy(JSContext *ctx, JSValueConst obj);
 #endif
 /* instantiate and evaluate a bytecode function. Only used when
    reading a script or module with JS_ReadObject() */

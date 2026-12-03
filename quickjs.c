@@ -1077,6 +1077,10 @@ struct JSModuleDef {
     bool has_tla; /* true if func_obj contains await */
     bool resolved;
     bool func_created;
+#ifdef QJS_LAZY_FUNCTIONS
+    /* being read from bytecode (JS_ReadModule): not freed by js_free_modules() */
+    bool lazy_reading;
+#endif
     JSModuleStatus status : 8;
     /* temp use during js_module_link() & js_module_evaluate() */
     int dfs_index, dfs_ancestor_index;
@@ -1299,6 +1303,7 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p);
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
 #ifdef QJS_LAZY_FUNCTIONS
 static int js_lazy_load(JSContext *ctx, JSFunctionBytecode *b);
+static void js_lazy_module_failed(JSContext *ctx, JSModuleDef *m);
 static uint8_t *js_lazy_read(JSContext *ctx, JSLazyBlob *blob, uint32_t off, uint32_t len);
 static void js_lazy_blob_free(JSRuntime *rt, JSLazyBlob *blob);
 #endif
@@ -3015,6 +3020,10 @@ static void js_free_modules(JSContext *ctx, JSFreeModuleEnum flag)
     struct list_head *el, *el1;
     list_for_each_safe(el, el1, &ctx->loaded_modules) {
         JSModuleDef *m = list_entry(el, JSModuleDef, link);
+#ifdef QJS_LAZY_FUNCTIONS
+        if (flag == JS_FREE_MODULE_NOT_RESOLVED && m->lazy_reading)
+            continue;
+#endif
         if (flag == JS_FREE_MODULE_ALL ||
             (flag == JS_FREE_MODULE_NOT_RESOLVED && !m->resolved)) {
             js_free_module_def(ctx, m);
@@ -38537,6 +38546,50 @@ JSValue JS_Eval2(JSContext *ctx, const char *input, size_t input_len, JSEvalOpti
     return JS_EvalThis2(ctx, ctx->global_obj, input, input_len, options);
 }
 
+#ifdef QJS_LAZY_FUNCTIONS
+/* A module others may already hold whose imports failed: it stays, resolved and evaluated
+   with the pending exception, so importing it fails with that error and nothing frees it
+   under its importers. */
+static void js_lazy_module_failed(JSContext *ctx, JSModuleDef *m)
+{
+    JSValue e = JS_GetException(ctx);
+    m->resolved = true;
+    m->status = JS_MODULE_STATUS_EVALUATED;
+    m->eval_has_exception = true;
+    JS_FreeValue(ctx, m->eval_exception);
+    m->eval_exception = js_dup(e);
+    JS_Throw(ctx, e);
+}
+
+int JS_ResolveModuleLazy(JSContext *ctx, JSValueConst obj)
+{
+    struct list_head *el;
+    int i;
+
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE) {
+        JSModuleDef *m = JS_VALUE_GET_PTR(obj);
+        if (js_resolve_module(ctx, m) < 0) {
+            js_lazy_module_failed(ctx, m);
+            /* the resolution stopped halfway: modules it marked resolved with an import
+               missing fail the same way, or linking them later would follow a NULL */
+            list_for_each(el, &ctx->loaded_modules) {
+                JSModuleDef *m1 = list_entry(el, JSModuleDef, link);
+                if (!m1->resolved || m1->eval_has_exception)
+                    continue;
+                for(i = 0; i < m1->req_module_entries_count; i++) {
+                    if (!m1->req_module_entries[i].module) {
+                        js_lazy_module_failed(ctx, m1);
+                        break;
+                    }
+                }
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+#endif
+
 int JS_ResolveModule(JSContext *ctx, JSValueConst obj)
 {
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_MODULE) {
@@ -39788,6 +39841,8 @@ typedef struct BCReaderState {
     int func_depth;    /* function records being read around this point */
     bool no_resolve;   /* a module's imports stay unresolved (js_lazy_compile_module) */
     bool lazy_format;  /* the blob was written with JS_WRITE_OBJ_LAZY */
+    /* the end of the bytes in RAM from buf_start on (buf_end may stop at a body's end) */
+    const uint8_t *data_end;
 #endif
     /* object references */
     JSObject **objects;
@@ -40577,19 +40632,22 @@ static int JS_ReadFunctionBodyAt(BCReaderState *s, JSFunctionBytecode *b, uint32
                                  uint32_t len)
 {
     const uint8_t *start = s->buf_start, *ptr = s->ptr, *end = s->buf_end;
+    const uint8_t *data_end = s->data_end ? s->data_end : s->buf_end;
     uint32_t base = s->base_off;
     uint8_t *tmp = NULL;
     int ret;
 
-    if (start && off >= base && (uint64_t)off - base + len <= (uint64_t)(end - start)) {
+    if (start && off >= base && (uint64_t)off - base + len <= (uint64_t)(data_end - start)) {
         s->ptr = start + (off - base);
         s->buf_end = s->ptr + len;
+        s->data_end = data_end;
     } else if (s->lazy) {
         tmp = js_lazy_read(s->ctx, s->lazy, off, len);
         if (!tmp)
             return -1;
         s->buf_start = s->ptr = tmp;
         s->buf_end = tmp + len;
+        s->data_end = s->buf_end;
         s->base_off = off;
     } else {
         bc_read_error_end(s);
@@ -40604,6 +40662,7 @@ static int JS_ReadFunctionBodyAt(BCReaderState *s, JSFunctionBytecode *b, uint32
     s->buf_start = start;
     s->ptr = ptr;
     s->buf_end = end;
+    s->data_end = data_end;
     s->base_off = base;
     js_free(s->ctx, tmp);
     return ret;
@@ -40735,6 +40794,9 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m = js_new_module_def(ctx, module_name);
     if (!m)
         goto fail;
+#ifdef QJS_LAZY_FUNCTIONS
+    m->lazy_reading = true;
+#endif
     obj = js_dup(JS_MKPTR(JS_TAG_MODULE, m));
     if (bc_get_leb128_int(s, &m->req_module_entries_count))
         goto fail;
@@ -40845,17 +40907,23 @@ static JSValue JS_ReadModule(BCReaderState *s)
         goto fail;
 #ifdef QJS_LAZY_FUNCTIONS
     /* Loading an import can read or compile a module that imports this one back (a cycle),
-       which resolves this one's imports by name: they must all be there by then. */
+       which resolves this one's imports by name: they must all be there by then. From here
+       on other modules may hold this one, so a failure marks it failed instead of freeing
+       it. */
     for(i = 0; i < m->req_module_entries_count && !s->no_resolve; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         if (!rme->module) {
             rme->module = js_host_resolve_imported_module_atom(s->ctx, m->module_name,
                                                                rme->module_name,
                                                                rme->attributes);
-            if (!rme->module)
-                goto fail;
+            if (!rme->module) {
+                m->lazy_reading = false;
+                js_lazy_module_failed(ctx, m);
+                return JS_EXCEPTION;
+            }
         }
     }
+    m->lazy_reading = false;
 #endif
     return obj;
  fail:
