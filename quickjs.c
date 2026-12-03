@@ -378,7 +378,8 @@ typedef struct JSArena {
 #define JS_PAGEMAP_LEVEL_BITS 10
 #define JS_PAGEMAP_DEPTH      1
 #endif
-#define JS_PAGEMAP_DIR_BITS (JS_PAGEMAP_ADDR_BITS - JS_ARENA_PAGE_BITS -                              JS_PAGEMAP_LEAF_BITS)
+#define JS_PAGEMAP_DIR_BITS (JS_PAGEMAP_ADDR_BITS - JS_ARENA_PAGE_BITS - \n                             JS_PAGEMAP_LEAF_BITS)
+#define JS_PAGEMAP_CACHE 16 /* 64-bit: leaves found last, by region */
 
 typedef struct JSPageLeaf {
     uint32_t bits[(1 << JS_PAGEMAP_LEAF_BITS) / 32];
@@ -386,7 +387,13 @@ typedef struct JSPageLeaf {
 
 typedef struct JSArenaState {
     struct list_head free_arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
+#if JS_PAGEMAP_DEPTH == 1
+    JSPageLeaf *pagemap[1 << JS_PAGEMAP_DIR_BITS]; /* leaves by region */
+#else
     void *pagemap;                /* root of the page map, NULL until the first page */
+    uintptr_t cache_region[JS_PAGEMAP_CACHE];
+    JSPageLeaf *cache_leaf[JS_PAGEMAP_CACHE];
+#endif
     JSArenaPageFunctions pf;      /* page_alloc NULL: no arenas yet */
     void *pf_opaque;
     size_t n_pages;
@@ -2165,9 +2172,50 @@ static void js_arena_free_all(JSRuntime *rt)
     }
 }
 
+/* the allocator calls with what each block costs in malloc_size */
 static size_t js_arena_charge(JSRuntime *rt, const void *ptr)
 {
     return js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+}
+
+static void *js_arena_malloc_c(JSRuntime *rt, size_t size, size_t *charge)
+{
+    void *ptr = js_arena_malloc(rt, size);
+    if (ptr)
+        *charge = js_arena_charge(rt, ptr);
+    return ptr;
+}
+
+static void *js_arena_calloc_c(JSRuntime *rt, size_t count, size_t size,
+                               size_t *charge)
+{
+    void *ptr = js_arena_calloc(rt, count, size);
+    if (ptr)
+        *charge = js_arena_charge(rt, ptr);
+    return ptr;
+}
+
+static size_t js_arena_free_c(JSRuntime *rt, void *ptr)
+{
+    size_t charge = js_arena_charge(rt, ptr);
+    js_arena_free(rt, ptr);
+    return charge;
+}
+
+static void js_arena_sizes(JSRuntime *rt, const void *ptr, size_t *usable,
+                           size_t *charge)
+{
+    *usable = js_arena_usable_size(rt, ptr);
+    *charge = *usable + MALLOC_OVERHEAD;
+}
+
+static void *js_arena_realloc_c(JSRuntime *rt, void *ptr, size_t size,
+                                size_t *charge)
+{
+    ptr = js_arena_realloc(rt, ptr, size);
+    if (ptr)
+        *charge = js_arena_charge(rt, ptr);
+    return ptr;
 }
 #else /* QJS_COMPACT_ARENA */
 
@@ -2212,31 +2260,62 @@ static void *pagemap_alloc(JSRuntime *rt, size_t size)
 
 /* The leaf holding the bit of page 'page', or NULL. With 'create', missing
    directory levels and leaves are allocated (NULL on failure). */
-static inline JSPageLeaf *pagemap_leaf(JSRuntime *rt, uintptr_t page,
-                                       bool create)
+#if JS_PAGEMAP_DEPTH == 1
+static JSPageLeaf *pagemap_leaf(JSRuntime *rt, uintptr_t page, bool create)
 {
+    JSPageLeaf **slot = &rt->arena_state.pagemap[page >> JS_PAGEMAP_LEAF_BITS];
+    if (!*slot && create)
+        *slot = pagemap_alloc(rt, sizeof(JSPageLeaf));
+    return *slot;
+}
+
+static inline JSPageLeaf *pagemap_find(JSRuntime *rt, uintptr_t page)
+{
+    return rt->arena_state.pagemap[page >> JS_PAGEMAP_LEAF_BITS];
+}
+#else
+static no_inline JSPageLeaf *pagemap_leaf(JSRuntime *rt, uintptr_t page,
+                                          bool create)
+{
+    JSArenaState *s = &rt->arena_state;
     uintptr_t region = page >> JS_PAGEMAP_LEAF_BITS;
-    void **slot = (void **)&rt->arena_state.pagemap;
+    void **slot = &s->pagemap;
+    void *p = NULL;
     int d;
 
     for (d = JS_PAGEMAP_DEPTH; d >= 0; d--) {
-        void *p = *slot;
+        p = *slot;
         if (unlikely(!p)) {
             if (!create)
-                return NULL;
+                break;
             p = pagemap_alloc(rt, d == 0 ? sizeof(JSPageLeaf) :
                               sizeof(void *) << JS_PAGEMAP_LEVEL_BITS);
             if (!p)
-                return NULL;
+                break;
             *slot = p;
         }
         if (d == 0)
-            return p;
+            break;
         slot = (void **)p + ((region >> ((d - 1) * JS_PAGEMAP_LEVEL_BITS)) &
                              (((uintptr_t)1 << JS_PAGEMAP_LEVEL_BITS) - 1));
     }
-    return NULL;
+    /* remember the answer, a missing leaf too: a leaf is only ever added
+       here, and lives until the runtime is freed */
+    s->cache_region[region & (JS_PAGEMAP_CACHE - 1)] = region;
+    s->cache_leaf[region & (JS_PAGEMAP_CACHE - 1)] = p;
+    return p;
 }
+
+static inline JSPageLeaf *pagemap_find(JSRuntime *rt, uintptr_t page)
+{
+    JSArenaState *s = &rt->arena_state;
+    uintptr_t region = page >> JS_PAGEMAP_LEAF_BITS;
+    unsigned int i = region & (JS_PAGEMAP_CACHE - 1);
+    if (likely(s->cache_region[i] == region))
+        return s->cache_leaf[i];
+    return pagemap_leaf(rt, page, false);
+}
+#endif
 
 /* true if ptr lies in one of this runtime's arena pages */
 static inline bool arena_owns(JSRuntime *rt, const void *ptr)
@@ -2246,11 +2325,11 @@ static inline bool arena_owns(JSRuntime *rt, const void *ptr)
     JSPageLeaf *leaf;
     unsigned int i;
 #if JS_PAGEMAP_ADDR_BITS < 64 && UINTPTR_MAX > 0xffffffffu
-    if (a >> JS_PAGEMAP_ADDR_BITS)
+    if (unlikely(a >> JS_PAGEMAP_ADDR_BITS))
         return false;
 #endif
     page = a >> JS_ARENA_PAGE_BITS;
-    leaf = pagemap_leaf(rt, page, false);
+    leaf = pagemap_find(rt, page);
     if (!leaf)
         return false;
     i = page & ((1 << JS_PAGEMAP_LEAF_BITS) - 1);
@@ -2295,6 +2374,10 @@ static void js_arena_init(JSRuntime *rt)
     int i;
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
         init_list_head(&s->free_arena_list[i]);
+#if JS_PAGEMAP_DEPTH > 1
+    for (i = 0; i < JS_PAGEMAP_CACHE; i++)
+        s->cache_region[i] = UINTPTR_MAX; /* no region: addresses are 48-bit */
+#endif
     s->pf = js_arena_page_defaults;
     s->pf_opaque = js_arena_page_defaults_opaque;
 }
@@ -2319,7 +2402,7 @@ static void arena_page_release(JSRuntime *rt, JSArena *ar)
 {
     JSArenaState *s = &rt->arena_state;
     uintptr_t page = (uintptr_t)ar >> JS_ARENA_PAGE_BITS;
-    pagemap_set(pagemap_leaf(rt, page, false), page, false);
+    pagemap_set(pagemap_find(rt, page), page, false);
     s->n_pages--;
     JS_ARENA_UNPOISON(ar, JS_ARENA_PAGE_SIZE_);
     s->pf.page_free(s->pf_opaque, ar);
@@ -2366,8 +2449,9 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
     return ar;
 }
 
-static void *js_arena_malloc(JSRuntime *rt, size_t size)
+static void *js_arena_malloc_c(JSRuntime *rt, size_t size, size_t *charge)
 {
+    void *p;
     if (unlikely(size == 0))
         size = 1;
     if (size <= JS_ARENA_MAX_SMALL_SIZE) {
@@ -2396,10 +2480,20 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
         }
         if (unlikely(++ar->n_used_blocks == ar->n_blocks))
             list_del(&ar->free_link);
+        *charge = ar->block_size;
         return b;
     }
  large:
-    return rt->mf.js_malloc(rt->malloc_state.opaque, size);
+    p = rt->mf.js_malloc(rt->malloc_state.opaque, size);
+    if (p)
+        *charge = rt->mf.js_malloc_usable_size(p) + MALLOC_OVERHEAD;
+    return p;
+}
+
+static void *js_arena_malloc(JSRuntime *rt, size_t size)
+{
+    size_t charge;
+    return js_arena_malloc_c(rt, size, &charge);
 }
 
 static void arena_free_block(JSRuntime *rt, JSArena *ar, void *ptr)
@@ -2416,68 +2510,95 @@ static void arena_free_block(JSRuntime *rt, JSArena *ar, void *ptr)
     }
 }
 
-static void js_arena_free(JSRuntime *rt, void *ptr)
+static inline JSArena *arena_find(JSRuntime *rt, const void *ptr)
 {
-    if (!ptr)
-        return;
-    if (arena_owns(rt, ptr))
-        arena_free_block(rt, arena_of(ptr), ptr);
-    else
-        rt->mf.js_free(rt->malloc_state.opaque, ptr);
+    return arena_owns(rt, ptr) ? arena_of(ptr) : NULL;
 }
 
-static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
-{
-    if (!ptr)
-        return 0;
-    if (arena_owns(rt, ptr))
-        return arena_of(ptr)->block_size;
-    return rt->mf.js_malloc_usable_size(ptr);
-}
-
-/* what a block costs in malloc_size: an arena block its class size, a large
+/* What a block costs in malloc_size: an arena block its class size, a large
    block its usable size and the backing allocator's overhead. Free slots
    are not counted, as with the header arenas: charging whole pages would
    keep the GC threshold up after a collection that leaves pages part
    used, and delay the next one. */
-static size_t js_arena_charge(JSRuntime *rt, const void *ptr)
+static size_t js_arena_free_c(JSRuntime *rt, void *ptr)
 {
-    if (arena_owns(rt, ptr))
-        return arena_of(ptr)->block_size;
-    return rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+    JSArena *ar = arena_find(rt, ptr);
+    size_t charge;
+    if (ar) {
+        charge = ar->block_size;
+        arena_free_block(rt, ar, ptr);
+    } else {
+        charge = rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+        rt->mf.js_free(rt->malloc_state.opaque, ptr);
+    }
+    return charge;
 }
 
-static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
+static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
+{
+    JSArena *ar;
+    if (!ptr)
+        return 0;
+    ar = arena_find(rt, ptr);
+    if (ar)
+        return ar->block_size;
+    return rt->mf.js_malloc_usable_size(ptr);
+}
+
+static void js_arena_sizes(JSRuntime *rt, const void *ptr, size_t *usable,
+                           size_t *charge)
+{
+    JSArena *ar = arena_find(rt, ptr);
+    if (ar) {
+        *usable = *charge = ar->block_size;
+    } else {
+        *usable = rt->mf.js_malloc_usable_size(ptr);
+        *charge = *usable + MALLOC_OVERHEAD;
+    }
+}
+
+static void *js_arena_realloc_c(JSRuntime *rt, void *ptr, size_t size,
+                                size_t *charge)
 {
     /* js_realloc_rt already handles ptr == NULL and size == 0 */
-    if (arena_owns(rt, ptr)) {
-        JSArena *ar = arena_of(ptr);
-        unsigned int block_size = ar->block_size;
-        void *new_ptr;
+    JSArena *ar = arena_find(rt, ptr);
+    void *new_ptr;
 
-        if (size <= block_size)
-            return ptr; /* still fits the current size class */
-        new_ptr = js_arena_malloc(rt, size);
+    if (ar) {
+        unsigned int block_size = ar->block_size;
+        if (size <= block_size) {
+            *charge = block_size; /* still fits the current size class */
+            return ptr;
+        }
+        new_ptr = js_arena_malloc_c(rt, size, charge);
         if (!new_ptr)
             return NULL;
         memcpy(new_ptr, ptr, block_size);
         arena_free_block(rt, ar, ptr);
         return new_ptr;
     }
-    return rt->mf.js_realloc(rt->malloc_state.opaque, ptr, size);
+    new_ptr = rt->mf.js_realloc(rt->malloc_state.opaque, ptr, size);
+    if (new_ptr)
+        *charge = rt->mf.js_malloc_usable_size(new_ptr) + MALLOC_OVERHEAD;
+    return new_ptr;
 }
 
-static void *js_arena_calloc(JSRuntime *rt, size_t count, size_t size)
+static void *js_arena_calloc_c(JSRuntime *rt, size_t count, size_t size,
+                               size_t *charge)
 {
     size_t n = count * size; /* overflow already checked by js_calloc_rt */
+    void *ptr;
     if (n <= JS_ARENA_MAX_SMALL_SIZE) {
         /* arena memory is recycled (dirty), so zero it here */
-        void *ptr = js_arena_malloc(rt, n);
+        ptr = js_arena_malloc_c(rt, n, charge);
         if (unlikely(!ptr))
             return NULL;
         return memset(ptr, 0, n);
     }
-    return rt->mf.js_calloc(rt->malloc_state.opaque, 1, n);
+    ptr = rt->mf.js_calloc(rt->malloc_state.opaque, 1, n);
+    if (ptr)
+        *charge = rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
+    return ptr;
 }
 
 /* free the pages under one node of the page map, then the node */
@@ -2514,9 +2635,19 @@ static void js_arena_free_all(JSRuntime *rt)
     JSArenaState *s = &rt->arena_state;
     int i;
 
+#if JS_PAGEMAP_DEPTH == 1
+    for (i = 0; i < (1 << JS_PAGEMAP_DIR_BITS); i++) {
+        if (s->pagemap[i])
+            pagemap_free(rt, s->pagemap[i], 0, i);
+        s->pagemap[i] = NULL;
+    }
+#else
     if (s->pagemap)
         pagemap_free(rt, s->pagemap, JS_PAGEMAP_DEPTH, 0);
     s->pagemap = NULL;
+    for (i = 0; i < JS_PAGEMAP_CACHE; i++)
+        s->cache_region[i] = UINTPTR_MAX;
+#endif
     s->n_pages = 0;
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
         init_list_head(&s->free_arena_list[i]);
@@ -2548,6 +2679,7 @@ static void js_def_page_free(void *opaque, void *page)
 void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 {
     void *ptr;
+    size_t charge;
     JSMallocState *s;
 
     /* Do not allocate zero bytes: behavior is platform dependent */
@@ -2562,18 +2694,19 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
     if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
         return NULL;
 
-    ptr = js_arena_calloc(rt, count, size);
+    ptr = js_arena_calloc_c(rt, count, size, &charge);
     if (!ptr)
         return NULL;
 
     s->malloc_count++;
-    s->malloc_size += js_arena_charge(rt, ptr);
+    s->malloc_size += charge;
     return ptr;
 }
 
 void *js_malloc_rt(JSRuntime *rt, size_t size)
 {
     void *ptr;
+    size_t charge;
     JSMallocState *s;
 
     /* Do not allocate zero bytes: behavior is platform dependent */
@@ -2585,12 +2718,12 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
     if (unlikely(s->malloc_size + size > s->malloc_limit - 1))
         return NULL;
 
-    ptr = js_arena_malloc(rt, size);
+    ptr = js_arena_malloc_c(rt, size, &charge);
     if (!ptr)
         return NULL;
 
     s->malloc_count++;
-    s->malloc_size += js_arena_charge(rt, ptr);
+    s->malloc_size += charge;
     return ptr;
 }
 
@@ -2602,19 +2735,18 @@ void js_free_rt(JSRuntime *rt, void *ptr)
         return;
 
     s = &rt->malloc_state;
-    size_t free_size = js_arena_charge(rt, ptr);
+    size_t free_size = js_arena_free_c(rt, ptr);
     if (unlikely(free_size > s->malloc_size)) {
         printf("js_free_rt: malloc_size underflow: freeing %zu but only %zu tracked\n", free_size, s->malloc_size);
         abort();
     }
     s->malloc_count--;
     s->malloc_size -= free_size;
-    js_arena_free(rt, ptr);
 }
 
 void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
 {
-    size_t old_size, old_charge;
+    size_t old_size, old_charge, new_charge;
     JSMallocState *s;
 
     if (!ptr) {
@@ -2626,18 +2758,17 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
         js_free_rt(rt, ptr);
         return NULL;
     }
-    old_size = js_arena_usable_size(rt, ptr);
+    js_arena_sizes(rt, ptr, &old_size, &old_charge);
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
     if (s->malloc_size + size - old_size > s->malloc_limit - 1)
         return NULL;
 
-    old_charge = js_arena_charge(rt, ptr);
-    ptr = js_arena_realloc(rt, ptr, size);
+    ptr = js_arena_realloc_c(rt, ptr, size, &new_charge);
     if (!ptr)
         return NULL;
 
-    s->malloc_size += js_arena_charge(rt, ptr) - old_charge;
+    s->malloc_size += new_charge - old_charge;
     return ptr;
 }
 
