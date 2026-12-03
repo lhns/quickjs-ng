@@ -361,6 +361,12 @@ struct JSRuntime {
     struct list_head tmp_obj_list; /* used during GC */
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
+#ifdef QJS_LAZY_FUNCTIONS
+    JSLazyStats lazy_stats;
+    JSLazyStoreFunc *lazy_store;
+    void *lazy_store_opaque;
+    int lazy_write_flags;
+#endif
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     struct list_head string_list; /* list of JSString.link */
 #endif
@@ -852,6 +858,17 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
+#ifdef QJS_LAZY_FUNCTIONS
+/* A blob functions read their bodies from: the store and the blob's atom table. */
+typedef struct JSLazyBlob {
+    int ref_count;
+    JSLazySource src;
+    uint32_t first_atom;
+    uint32_t atom_count;
+    JSAtom *atoms;
+} JSLazyBlob;
+#endif
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t is_strict_mode : 1;
@@ -866,7 +883,12 @@ typedef struct JSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+#ifdef QJS_LAZY_FUNCTIONS
+    /* read from a sized record: code, vardefs and cpool are separate blocks */
+    uint8_t is_sized : 1;
+    uint8_t called : 1; /* called since the last eviction pass */
+    uint8_t on_stack : 1; /* only during an eviction pass */
+#endif
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -888,6 +910,12 @@ typedef struct JSFunctionBytecode {
     int pc2line_len;
     uint8_t *pc2line_buf;
     char *source;
+#ifdef QJS_LAZY_FUNCTIONS
+    /* where the body is (byte_code_buf is NULL until it is read); NULL if not lazy */
+    JSLazyBlob *lazy_blob;
+    uint32_t lazy_off;
+    uint32_t lazy_len;
+#endif
 } JSFunctionBytecode;
 
 typedef struct JSBoundFunction {
@@ -1268,6 +1296,14 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
                                int atom_type);
 static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p);
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
+#ifdef QJS_LAZY_FUNCTIONS
+static int js_lazy_load(JSContext *ctx, JSFunctionBytecode *b);
+static void js_lazy_blob_free(JSRuntime *rt, JSLazyBlob *blob);
+#endif
+#ifdef QJS_LAZY_FORCE
+static int js_lazy_force_store(JSContext *ctx, void *opaque, const uint8_t *blob,
+                               size_t len, JSLazySource *src);
+#endif
 static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
                                   JSValueConst this_obj,
                                   int argc, JSValueConst *argv, int flags);
@@ -2334,6 +2370,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->malloc_state = ms;
     js_arena_init(rt);
     rt->malloc_gc_threshold = 256 * 1024;
+#ifdef QJS_LAZY_FORCE
+    rt->lazy_store = js_lazy_force_store;
+#endif
 
     init_list_head(&rt->context_list);
     init_list_head(&rt->gc_obj_list);
@@ -2643,6 +2682,12 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
 
 void JS_FreeRuntime(JSRuntime *rt)
 {
+#ifdef QJS_LAZY_FORCE
+    /* test build: show that the lazy paths ran */
+    if (getenv("QJS_LAZY_STATS"))
+        fprintf(stderr, "lazy: %" PRIu64 " stubs, %" PRIu64 " loads, %" PRIu64 " evictions\n",
+                rt->lazy_stats.stubs, rt->lazy_stats.loads, rt->lazy_stats.evictions);
+#endif
     struct list_head *el, *el1;
     bool leak = false;
     int i;
@@ -7477,6 +7522,9 @@ static void gc_free_cycles(JSRuntime *rt)
 
 void JS_RunGC(JSRuntime *rt)
 {
+#ifdef QJS_LAZY_STRESS
+    JS_EvictFunctionBodies(rt, JS_EVICT_ALL);
+#endif
     /* decrement the reference of the children of each object. mark =
        1 after this pass. */
     gc_decref(rt);
@@ -8649,6 +8697,10 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+#ifdef QJS_LAZY_STRESS
+    /* test build: drop every body that is not running */
+    JS_EvictFunctionBodies(rt, JS_EVICT_ALL);
+#endif
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
             JS_ThrowInterrupted(ctx);
@@ -18111,6 +18163,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                          argv, flags);
     }
     b = p->u.func.function_bytecode;
+#ifdef QJS_LAZY_FUNCTIONS
+    if (unlikely(!b->byte_code_buf) && js_lazy_load(caller_ctx, b))
+        return JS_EXCEPTION;
+    b->called = 1;
+#endif
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -21134,6 +21191,11 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     sf = &s->frame;
     p = JS_VALUE_GET_OBJ(func_obj);
     b = p->u.func.function_bytecode;
+#ifdef QJS_LAZY_FUNCTIONS
+    if (unlikely(!b->byte_code_buf) && js_lazy_load(ctx, b))
+        return -1;
+    b->called = 1;
+#endif
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = false;
     sf->cur_pc = b->byte_code_buf;
@@ -37159,6 +37221,15 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
+#ifdef QJS_LAZY_FUNCTIONS
+    if (b->is_sized) {
+        js_free_rt(rt, b->byte_code_buf);
+        js_free_rt(rt, b->vardefs);
+        js_free_rt(rt, b->cpool);
+    }
+    if (b->lazy_blob)
+        js_lazy_blob_free(rt, b->lazy_blob);
+#endif
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
@@ -38123,6 +38194,75 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
+#ifdef QJS_LAZY_FUNCTIONS
+/* Writes a freshly compiled function as lazy bytecode and reads it back through the
+   runtime's store. Any failure keeps the compiled function: lazy bodies save memory, they
+   are not needed to run. */
+static JSValue js_lazy_compile(JSContext *ctx, JSValue fun_obj)
+{
+    JSRuntime *rt = ctx->rt;
+    JSLazySource src;
+    JSValue obj;
+    size_t len;
+    uint8_t *buf;
+
+    buf = JS_WriteObject(ctx, &len, fun_obj,
+                         JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_LAZY | rt->lazy_write_flags);
+    if (!buf) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return fun_obj;
+    }
+    memset(&src, 0, sizeof(src));
+    if (rt->lazy_store(ctx, rt->lazy_store_opaque, buf, len, &src)) {
+        js_free(ctx, buf);
+        return fun_obj;
+    }
+    obj = JS_ReadObjectLazy(ctx, buf, len, JS_READ_OBJ_BYTECODE, &src);
+    js_free(ctx, buf);
+    if (JS_IsException(obj)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return fun_obj;
+    }
+    JS_FreeValue(ctx, fun_obj);
+    return obj;
+}
+
+void JS_SetLazyCompile(JSRuntime *rt, JSLazyStoreFunc *store, void *opaque,
+                       int write_flags)
+{
+    rt->lazy_store = store;
+    rt->lazy_store_opaque = opaque;
+    rt->lazy_write_flags = write_flags & (JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_STRIP_DEBUG);
+}
+#endif
+
+#ifdef QJS_LAZY_FORCE
+/* test build: every script and module runs from a lazy blob, in a copy */
+static int js_lazy_force_read(void *opaque, uint8_t *buf, uint32_t off, uint32_t len)
+{
+    memcpy(buf, (uint8_t *)opaque + off, len);
+    return 0;
+}
+
+static void js_lazy_force_release(JSRuntime *rt, void *opaque)
+{
+    js_free_rt(rt, opaque);
+}
+
+static int js_lazy_force_store(JSContext *ctx, void *opaque, const uint8_t *blob,
+                               size_t len, JSLazySource *src)
+{
+    uint8_t *copy = js_malloc(ctx, max_int(len, 1));
+    if (!copy)
+        return -1;
+    memcpy(copy, blob, len);
+    src->read = js_lazy_force_read;
+    src->release = js_lazy_force_release;
+    src->opaque = copy;
+    return 0;
+}
+#endif
+
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
                                  const char *filename, int line, int flags, int scope_idx)
@@ -38217,6 +38357,10 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fun_obj = js_create_function(ctx, fd);
     if (JS_IsException(fun_obj))
         goto fail1;
+#ifdef QJS_LAZY_FUNCTIONS
+    if (ctx->rt->lazy_store && eval_type != JS_EVAL_TYPE_DIRECT)
+        fun_obj = js_lazy_compile(ctx, fun_obj);
+#endif
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
         m->func_obj = fun_obj;
@@ -38476,6 +38620,9 @@ typedef enum BCTagEnum {
 } BCTagEnum;
 
 #define BC_VERSION 28
+#ifdef QJS_LAZY_FUNCTIONS
+#define BC_VERSION_LAZY (BC_VERSION | 0x40)
+#endif
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -38485,6 +38632,9 @@ typedef struct BCWriterState {
     bool allow_reference;
     bool allow_source;
     bool allow_debug;
+#ifdef QJS_LAZY_FUNCTIONS
+    bool lazy; /* sized function records (JS_WRITE_OBJ_LAZY) */
+#endif
     uint32_t first_atom;
     uint32_t *atom_to_idx;
     int atom_to_idx_size;
@@ -38754,12 +38904,108 @@ static int JS_WriteBigInt(BCWriterState *s, JSValueConst obj)
 
 static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj);
 
+#ifdef QJS_LAZY_FUNCTIONS
+/* Flag bit of a sized function record. Layout after the tag:
+     u16 flags, u32 size (bytes after this field), u8 strict, atom name, counts, local count,
+     closure vars, [atom filename, line, column]                      <- header
+     vardefs, u32 cpool size, cpool, bytecode, [pc2line, source]      <- body
+   The header is what a function needs before its first call; the source comes last, so a
+   lazily read function finds it at the end of its record. */
+#define BC_FUNC_SIZED (1 << 12)
+
+static void bc_patch_u32(BCWriterState *s, size_t pos)
+{
+    put_u32(s->dbuf.buf + pos, s->dbuf.size - pos - 4);
+}
+
+static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
+                                 uint32_t flags)
+{
+    size_t size_pos, cpool_pos;
+    int idx, i;
+
+    bc_put_u16(s, flags | BC_FUNC_SIZED);
+    size_pos = s->dbuf.size;
+    bc_put_u32(s, 0);
+    bc_put_u8(s, b->is_strict_mode);
+    bc_put_atom(s, b->func_name);
+    bc_put_leb128(s, b->arg_count);
+    bc_put_leb128(s, b->var_count);
+    bc_put_leb128(s, b->defined_arg_count);
+    bc_put_leb128(s, b->stack_size);
+    bc_put_leb128(s, b->var_ref_count);
+    bc_put_leb128(s, b->closure_var_count);
+    bc_put_leb128(s, b->cpool_count);
+    bc_put_leb128(s, b->byte_code_len);
+    bc_put_leb128(s, b->vardefs ? b->arg_count + b->var_count : 0);
+    for(i = 0; i < b->closure_var_count; i++) {
+        JSClosureVar *cv = &b->closure_var[i];
+        bc_put_atom(s, cv->var_name);
+        bc_put_leb128(s, cv->var_idx);
+        flags = idx = 0;
+        bc_set_flags(&flags, &idx, cv->closure_type, 3);
+        bc_set_flags(&flags, &idx, cv->is_const, 1);
+        bc_set_flags(&flags, &idx, cv->is_lexical, 1);
+        bc_set_flags(&flags, &idx, cv->var_kind, 4);
+        bc_put_leb128(s, flags);
+    }
+    if (s->allow_debug) {
+        bc_put_atom(s, b->filename);
+        bc_put_leb128(s, b->line_num);
+        bc_put_leb128(s, b->col_num);
+    }
+    if (b->vardefs) {
+        for(i = 0; i < b->arg_count + b->var_count; i++) {
+            JSVarDef *vd = &b->vardefs[i];
+            bc_put_atom(s, vd->var_name);
+            bc_put_leb128(s, vd->scope_level);
+            bc_put_leb128(s, vd->scope_next + 1);
+            flags = idx = 0;
+            bc_set_flags(&flags, &idx, vd->var_kind, 4);
+            bc_set_flags(&flags, &idx, vd->is_const, 1);
+            bc_set_flags(&flags, &idx, vd->is_lexical, 1);
+            bc_set_flags(&flags, &idx, vd->is_captured, 1);
+            bc_put_u8(s, flags);
+            if (vd->is_captured)
+                bc_put_leb128(s, vd->var_ref_idx);
+        }
+    }
+    cpool_pos = s->dbuf.size;
+    bc_put_u32(s, 0);
+    for(i = 0; i < b->cpool_count; i++) {
+        if (JS_WriteObjectRec(s, b->cpool[i]))
+            return -1;
+    }
+    bc_patch_u32(s, cpool_pos);
+    if (JS_WriteFunctionBytecode(s, b))
+        return -1;
+    if (s->allow_debug) {
+        bc_put_leb128(s, b->pc2line_len);
+        dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
+        if (s->allow_source && b->source) {
+            bc_put_leb128(s, b->source_len);
+            dbuf_put(&s->dbuf, b->source, b->source_len);
+        } else {
+            bc_put_leb128(s, 0);
+        }
+    }
+    if (s->dbuf.error)
+        return -1;
+    bc_patch_u32(s, size_pos);
+    return 0;
+}
+#endif
+
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
     uint32_t flags;
     int idx, i;
 
+#ifdef QJS_LAZY_FUNCTIONS
+    if (!b->byte_code_buf && b->lazy_blob && js_lazy_load(s->ctx, b))
+        return -1;
+#endif
     bc_put_u8(s, BC_TAG_FUNCTION_BYTECODE);
     flags = idx = 0;
     bc_set_flags(&flags, &idx, b->has_prototype, 1);
@@ -38774,6 +39020,10 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     bc_set_flags(&flags, &idx, b->backtrace_barrier, 1);
     bc_set_flags(&flags, &idx, s->allow_debug, 1);
     assert(idx <= 16);
+#ifdef QJS_LAZY_FUNCTIONS
+    if (s->lazy)
+        return JS_WriteFunctionSized(s, b, flags);
+#endif
     bc_put_u16(s, flags);
     bc_put_u8(s, b->is_strict_mode);
     bc_put_atom(s, b->func_name);
@@ -39212,7 +39462,11 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
 
     dbuf1 = s->dbuf;
     js_dbuf_init(s->ctx, &s->dbuf);
+#ifdef QJS_LAZY_FUNCTIONS
+    bc_put_u8(s, s->lazy ? BC_VERSION_LAZY : BC_VERSION);
+#else
     bc_put_u8(s, BC_VERSION);
+#endif
     bc_put_u32(s, 0); // checksum, filled in after serialization
 
     bc_put_leb128(s, s->idx_to_atom_count);
@@ -39266,6 +39520,9 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     s->allow_reference = ((flags & JS_WRITE_OBJ_REFERENCE) != 0);
     s->allow_source = ((flags & JS_WRITE_OBJ_STRIP_SOURCE) == 0);
     s->allow_debug = ((flags & JS_WRITE_OBJ_STRIP_DEBUG) == 0);
+#ifdef QJS_LAZY_FUNCTIONS
+    s->lazy = ((flags & JS_WRITE_OBJ_LAZY) != 0);
+#endif
     /* XXX: could use a different version when bytecode is included */
     if (s->allow_bytecode)
         s->first_atom = JS_ATOM_END;
@@ -39322,6 +39579,11 @@ typedef struct BCReaderState {
     bool allow_sab;
     bool allow_bytecode;
     bool allow_reference;
+#ifdef QJS_LAZY_FUNCTIONS
+    JSLazyBlob *lazy;  /* nested functions become headers with a locator */
+    uint32_t base_off; /* offset of buf_start in the blob */
+    int func_depth;    /* function records being read around this point */
+#endif
     /* object references */
     JSObject **objects;
     int objects_count;
@@ -39661,6 +39923,10 @@ static JSValue JS_ReadBigInt(BCReaderState *s)
 }
 
 static JSValue JS_ReadObjectRec(BCReaderState *s);
+#ifdef QJS_LAZY_FUNCTIONS
+static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16);
+static JSValue js_lazy_source(JSContext *ctx, JSFunctionBytecode *b);
+#endif
 
 static int BC_add_object_ref1(BCReaderState *s, JSObject *p)
 {
@@ -39695,6 +39961,10 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 
     if (bc_get_u16(s, &v16))
         goto fail;
+#ifdef QJS_LAZY_FUNCTIONS
+    if (v16 & BC_FUNC_SIZED)
+        return JS_ReadFunctionSized(s, v16);
+#endif
     idx = 0;
     bc.has_prototype = bc_get_flags(v16, &idx, 1);
     bc.has_simple_parameter_list = bc_get_flags(v16, &idx, 1);
@@ -39916,6 +40186,278 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
 }
+
+
+#ifdef QJS_LAZY_FUNCTIONS
+static void bc_lazy_flags(JSFunctionBytecode *b, uint16_t v16, int *has_debug)
+{
+    int idx = 0;
+    b->has_prototype = bc_get_flags(v16, &idx, 1);
+    b->has_simple_parameter_list = bc_get_flags(v16, &idx, 1);
+    b->is_derived_class_constructor = bc_get_flags(v16, &idx, 1);
+    b->need_home_object = bc_get_flags(v16, &idx, 1);
+    b->func_kind = bc_get_flags(v16, &idx, 2);
+    b->new_target_allowed = bc_get_flags(v16, &idx, 1);
+    b->super_call_allowed = bc_get_flags(v16, &idx, 1);
+    b->super_allowed = bc_get_flags(v16, &idx, 1);
+    b->arguments_allowed = bc_get_flags(v16, &idx, 1);
+    b->backtrace_barrier = bc_get_flags(v16, &idx, 1);
+    *has_debug = bc_get_flags(v16, &idx, 1);
+}
+
+/* The counts of a sized record's header that its body needs. */
+typedef struct JSLazyCounts {
+    int local_count;
+    int cpool_count;
+    int byte_code_len;
+    int has_debug;
+} JSLazyCounts;
+
+/* Reads the body of a sized record into `b` and attaches it only once it is complete, so a
+   GC during the read sees a header without a body. On failure `b` is unchanged. A constant
+   pool `b` already has (after an eviction) is skipped, not read again. */
+static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b,
+                               const JSLazyCounts *n)
+{
+    JSContext *ctx = s->ctx;
+    JSVarDef *vardefs = NULL;
+    JSValue *cpool = NULL;
+    uint8_t *code = NULL, *pc2line = NULL;
+    char *source = NULL;
+    int i, vars_read = 0, cpool_read = 0, code_pos = 0, pc2line_len = 0, source_len = 0;
+    int pos, len, op, fidx;
+    uint32_t cpool_size, idx;
+    uint8_t v8;
+    JSAtom atom;
+
+    if (n->local_count) {
+        vardefs = js_mallocz(ctx, sizeof(*vardefs) * n->local_count);
+        if (!vardefs)
+            goto fail;
+        for(i = 0; i < n->local_count; i++) {
+            JSVarDef *vd = &vardefs[i];
+            if (bc_get_atom(s, &vd->var_name))
+                goto fail;
+            vars_read++;
+            if (bc_get_leb128_int(s, &vd->scope_level))
+                goto fail;
+            if (bc_get_leb128_int(s, &vd->scope_next))
+                goto fail;
+            vd->scope_next--;
+            if (bc_get_u8(s, &v8))
+                goto fail;
+            fidx = 0;
+            vd->var_kind = bc_get_flags(v8, &fidx, 4);
+            vd->is_const = bc_get_flags(v8, &fidx, 1);
+            vd->is_lexical = bc_get_flags(v8, &fidx, 1);
+            vd->is_captured = bc_get_flags(v8, &fidx, 1);
+            if (vd->is_captured && bc_get_leb128_u16(s, &vd->var_ref_idx))
+                goto fail;
+        }
+    }
+    if (bc_get_u32(s, &cpool_size))
+        goto fail;
+    if (b->cpool || n->cpool_count == 0) {
+        if (s->buf_end - s->ptr < cpool_size) {
+            bc_read_error_end(s);
+            goto fail;
+        }
+        s->ptr += cpool_size;
+    } else {
+        cpool = js_mallocz(ctx, sizeof(*cpool) * n->cpool_count);
+        if (!cpool)
+            goto fail;
+        s->func_depth++;
+        for(i = 0; i < n->cpool_count; i++) {
+            JSValue val = JS_ReadObjectRec(s);
+            if (JS_IsException(val)) {
+                s->func_depth--;
+                goto fail;
+            }
+            cpool[i] = val;
+            cpool_read++;
+        }
+        s->func_depth--;
+    }
+    code = js_malloc(ctx, max_int(n->byte_code_len, 1));
+    if (!code || bc_get_buf(s, code, n->byte_code_len))
+        goto fail;
+    for(pos = 0; pos < n->byte_code_len; pos += len) {
+        op = code[pos];
+        len = short_opcode_info(op).size;
+        switch(short_opcode_info(op).fmt) {
+        case OP_FMT_atom:
+        case OP_FMT_atom_u8:
+        case OP_FMT_atom_u16:
+        case OP_FMT_atom_label_u8:
+        case OP_FMT_atom_label_u16:
+            idx = get_u32(code + pos + 1);
+            if (bc_idx_to_atom(s, &atom, idx))
+                goto fail;
+            put_u32(code + pos + 1, atom);
+            break;
+        default:
+            break;
+        }
+        code_pos = pos + len;
+    }
+    if (n->has_debug) {
+        if (bc_get_leb128_int(s, &pc2line_len))
+            goto fail;
+        if (pc2line_len) {
+            pc2line = js_malloc(ctx, pc2line_len);
+            if (!pc2line || bc_get_buf(s, pc2line, pc2line_len))
+                goto fail;
+        }
+        if (bc_get_leb128_int(s, &source_len))
+            goto fail;
+        if (source_len) {
+            if (b->lazy_blob) {
+                /* read again on demand (js_lazy_source) */
+                if (s->buf_end - s->ptr < source_len) {
+                    bc_read_error_end(s);
+                    goto fail;
+                }
+                s->ptr += source_len;
+            } else {
+                source = js_mallocz(ctx, source_len + 1);
+                if (!source || bc_get_buf(s, source, source_len))
+                    goto fail;
+            }
+        }
+    }
+    /* attach: no allocation from here on */
+    b->vardefs = vardefs;
+    if (cpool) {
+        b->cpool = cpool;
+        b->cpool_count = n->cpool_count;
+    }
+    b->byte_code_buf = code;
+    b->byte_code_len = n->byte_code_len;
+    b->pc2line_buf = pc2line;
+    b->pc2line_len = pc2line_len;
+    b->source = source;
+    b->source_len = source_len;
+    return 0;
+ fail:
+    if (code)
+        free_bytecode_atoms(ctx->rt, code, code_pos, true);
+    js_free(ctx, code);
+    for(i = 0; i < vars_read; i++)
+        JS_FreeAtom(ctx, vardefs[i].var_name);
+    js_free(ctx, vardefs);
+    for(i = 0; i < cpool_read; i++)
+        JS_FreeValue(ctx, cpool[i]);
+    js_free(ctx, cpool);
+    js_free(ctx, pc2line);
+    js_free(ctx, source);
+    return -1;
+}
+
+static int bc_skip_atom(BCReaderState *s)
+{
+    uint32_t v;
+    return bc_get_leb128(s, &v);
+}
+
+/* A sized record from its u32 size on (`v16` is read). Nested functions of a lazy read
+   become headers that point at their record; everything else is read at once. */
+static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16)
+{
+    JSContext *ctx = s->ctx;
+    JSFunctionBytecode bc, *b;
+    JSValue obj;
+    JSLazyCounts n;
+    const uint8_t *record_start = s->ptr - 2, *record_end;
+    uint32_t size, flags;
+    uint8_t v8;
+    int i, idx;
+
+    memset(&bc, 0, sizeof(bc));
+    bc_lazy_flags(&bc, v16, &n.has_debug);
+    if (bc_get_u32(s, &size))
+        return JS_EXCEPTION;
+    if (s->buf_end - s->ptr < size) {
+        bc_read_error_end(s);
+        return JS_EXCEPTION;
+    }
+    record_end = s->ptr + size;
+    if (bc_get_u8(s, &v8))
+        return JS_EXCEPTION;
+    bc.is_strict_mode = (v8 > 0);
+    if (bc_get_atom(s, &bc.func_name))
+        return JS_EXCEPTION;
+    if (bc_get_leb128_u16(s, &bc.arg_count) ||
+        bc_get_leb128_u16(s, &bc.var_count) ||
+        bc_get_leb128_u16(s, &bc.defined_arg_count) ||
+        bc_get_leb128_u16(s, &bc.stack_size) ||
+        bc_get_leb128_u16(s, &bc.var_ref_count) ||
+        bc_get_leb128_u16(s, &bc.closure_var_count) ||
+        bc_get_leb128_int(s, &n.cpool_count) ||
+        bc_get_leb128_int(s, &n.byte_code_len) ||
+        bc_get_leb128_int(s, &n.local_count)) {
+        JS_FreeAtom(ctx, bc.func_name);
+        return JS_EXCEPTION;
+    }
+    b = js_mallocz(ctx, sizeof(*b) + bc.closure_var_count * sizeof(*b->closure_var));
+    if (!b) {
+        JS_FreeAtom(ctx, bc.func_name);
+        return JS_EXCEPTION;
+    }
+    memcpy(b, &bc, sizeof(*b));
+    JS_REF_COUNT(b) = 1;
+    b->is_sized = 1;
+    if (b->closure_var_count)
+        b->closure_var = (void *)(b + 1);
+    add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+    obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
+    b->realm = JS_DupContext(ctx);
+    for(i = 0; i < b->closure_var_count; i++) {
+        JSClosureVar *cv = &b->closure_var[i];
+        int var_idx;
+        if (bc_get_atom(s, &cv->var_name))
+            goto fail;
+        if (bc_get_leb128_int(s, &var_idx))
+            goto fail;
+        cv->var_idx = var_idx;
+        if (bc_get_leb128(s, &flags))
+            goto fail;
+        idx = 0;
+        cv->closure_type = bc_get_flags(flags, &idx, 3);
+        cv->is_const = bc_get_flags(flags, &idx, 1);
+        cv->is_lexical = bc_get_flags(flags, &idx, 1);
+        cv->var_kind = bc_get_flags(flags, &idx, 4);
+    }
+    if (n.has_debug) {
+        if (bc_get_atom(s, &b->filename) ||
+            bc_get_leb128_int(s, &b->line_num) ||
+            bc_get_leb128_int(s, &b->col_num))
+            goto fail;
+    }
+    if (s->lazy && s->func_depth > 0) {
+        b->lazy_blob = s->lazy;
+        s->lazy->ref_count++;
+        b->lazy_off = s->base_off + (record_start - s->buf_start);
+        b->lazy_len = record_end - record_start;
+        if (b->lazy_len >= s->lazy->src.min_size) {
+            s->ptr = record_end;
+            ctx->rt->lazy_stats.stubs++;
+            return obj;
+        }
+    }
+    if (JS_ReadFunctionBody(s, b, &n))
+        goto fail;
+    if (s->ptr != record_end) {
+        JS_ThrowSyntaxError(ctx, "invalid function record size");
+        goto fail;
+    }
+    return obj;
+ fail:
+    JS_FreeValue(ctx, obj);
+    return JS_EXCEPTION;
+}
+
+#endif /* QJS_LAZY_FUNCTIONS */
 
 static JSValue JS_ReadModule(BCReaderState *s)
 {
@@ -40481,7 +41023,11 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
 
     if (bc_get_u8(s, &v8))
         return -1;
+#ifdef QJS_LAZY_FUNCTIONS
+    if (v8 != BC_VERSION && v8 != BC_VERSION_LAZY) {
+#else
     if (v8 != BC_VERSION) {
+#endif
         JS_ThrowSyntaxError(s->ctx, "invalid version (%d expected=%d)",
                             v8, BC_VERSION);
         return -1;
@@ -40594,6 +41140,238 @@ JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len,
 {
     return JS_ReadObject2(ctx, buf, buf_len, flags, NULL);
 }
+
+#ifdef QJS_LAZY_FUNCTIONS
+static void js_lazy_blob_free(JSRuntime *rt, JSLazyBlob *blob)
+{
+    uint32_t i;
+    if (--blob->ref_count > 0)
+        return;
+    for(i = 0; i < blob->atom_count; i++)
+        JS_FreeAtomRT(rt, blob->atoms[i]);
+    js_free_rt(rt, blob->atoms);
+    if (blob->src.release)
+        blob->src.release(rt, blob->src.opaque);
+    js_free_rt(rt, blob);
+}
+
+/* Reads the record of `b` from the store into a fresh buffer. */
+static uint8_t *js_lazy_read(JSContext *ctx, JSFunctionBytecode *b,
+                             uint32_t off, uint32_t len)
+{
+    JSLazyBlob *blob = b->lazy_blob;
+    uint8_t *buf = js_malloc(ctx, max_int(len, 1));
+    if (!buf)
+        return NULL;
+    if (blob->src.read(blob->src.opaque, buf, off, len)) {
+        js_free(ctx, buf);
+        JS_ThrowInternalError(ctx, "function body unavailable");
+        return NULL;
+    }
+    ctx->rt->lazy_stats.bytes_read += len;
+    return buf;
+}
+
+static int js_lazy_load(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSLazyBlob *blob = b->lazy_blob;
+    BCReaderState ss, *s = &ss;
+    JSLazyCounts n;
+    uint16_t v16;
+    uint32_t size, v;
+    uint8_t v8;
+    uint8_t *buf;
+    int i, ret = -1;
+
+    if (!blob) {
+        JS_ThrowInternalError(ctx, "function has no body");
+        return -1;
+    }
+    buf = js_lazy_read(ctx, b, b->lazy_off, b->lazy_len);
+    if (!buf)
+        goto done;
+    memset(s, 0, sizeof(*s));
+    s->ctx = ctx;
+    s->buf_start = s->ptr = buf;
+    s->buf_end = buf + b->lazy_len;
+    s->allow_bytecode = true;
+    s->first_atom = blob->first_atom;
+    s->idx_to_atom = blob->atoms;
+    s->idx_to_atom_count = blob->atom_count;
+    s->lazy = blob;
+    s->base_off = b->lazy_off;
+    s->func_depth = 1;
+    /* the header again, without keeping it */
+    if (bc_get_u16(s, &v16) || !(v16 & BC_FUNC_SIZED) || bc_get_u32(s, &size) ||
+        bc_get_u8(s, &v8) || bc_skip_atom(s))
+        goto bad;
+    for(i = 0; i < 6; i++) {
+        if (bc_get_leb128(s, &v))
+            goto bad;
+    }
+    if (bc_get_leb128_int(s, &n.cpool_count) ||
+        bc_get_leb128_int(s, &n.byte_code_len) ||
+        bc_get_leb128_int(s, &n.local_count))
+        goto bad;
+    for(i = 0; i < b->closure_var_count; i++) {
+        if (bc_skip_atom(s) || bc_get_leb128(s, &v) || bc_get_leb128(s, &v))
+            goto bad;
+    }
+    n.has_debug = (v16 >> 11) & 1;
+    if (n.has_debug && (bc_skip_atom(s) || bc_get_leb128(s, &v) || bc_get_leb128(s, &v)))
+        goto bad;
+    if (JS_ReadFunctionBody(s, b, &n))
+        goto free_buf;
+    if (s->ptr != s->buf_end) {
+        /* the body is attached and consistent; the record had trailing bytes */
+        JS_ThrowSyntaxError(ctx, "invalid function record size");
+        goto free_buf;
+    }
+    ctx->rt->lazy_stats.loads++;
+    ret = 0;
+    goto free_buf;
+ bad:
+    if (!JS_HasException(ctx))
+        JS_ThrowSyntaxError(ctx, "invalid function record");
+ free_buf:
+    js_free(ctx, s->objects);
+    js_free(ctx, buf);
+ done:
+    if (blob->src.done)
+        blob->src.done(blob->src.opaque);
+    return ret;
+}
+
+/* The source of a lazily read function: the last source_len bytes of its record. */
+static JSValue js_lazy_source(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSValue str;
+    uint32_t off = b->lazy_off + b->lazy_len - b->source_len;
+    uint8_t *buf = js_lazy_read(ctx, b, off, b->source_len);
+    if (b->lazy_blob->src.done)
+        b->lazy_blob->src.done(b->lazy_blob->src.opaque);
+    if (!buf)
+        return JS_EXCEPTION;
+    str = JS_NewStringLen(ctx, (const char *)buf, b->source_len);
+    js_free(ctx, buf);
+    return str;
+}
+
+JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                          int flags, const JSLazySource *src)
+{
+    BCReaderState ss, *s = &ss;
+    JSLazyBlob *blob;
+    JSValue obj;
+
+    blob = js_mallocz(ctx, sizeof(*blob));
+    if (!blob) {
+        if (src->release)
+            src->release(ctx->rt, src->opaque);
+        return JS_EXCEPTION;
+    }
+    blob->ref_count = 1;
+    blob->src = *src;
+    if (buf_len > UINT32_MAX || (flags & JS_READ_OBJ_REFERENCE)) {
+        js_lazy_blob_free(ctx->rt, blob);
+        return JS_ThrowRangeError(ctx, "invalid lazy blob");
+    }
+    memset(s, 0, sizeof(*s));
+    s->ctx = ctx;
+    s->buf_start = buf;
+    s->buf_end = buf + buf_len;
+    s->ptr = buf;
+    s->allow_bytecode = ((flags & JS_READ_OBJ_BYTECODE) != 0);
+    s->first_atom = s->allow_bytecode ? JS_ATOM_END : 1;
+    s->lazy = blob;
+    if (JS_ReadObjectAtoms(s)) {
+        obj = JS_EXCEPTION;
+    } else {
+        obj = JS_ReadObjectRec(s);
+    }
+    /* the atom table moves to the blob, for the bodies read later */
+    blob->first_atom = s->first_atom;
+    blob->atom_count = s->idx_to_atom_count;
+    blob->atoms = s->idx_to_atom;
+    s->idx_to_atom = NULL;
+    s->idx_to_atom_count = 0;
+    if (!blob->atoms)
+        blob->atom_count = 0;
+    bc_reader_free(s);
+    js_free(ctx, s->sab_tab);
+    js_lazy_blob_free(ctx->rt, blob);
+    return obj;
+}
+
+/* Drops the body of `b`; its header and constant pool stay. */
+static void js_lazy_evict(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    int i;
+    free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
+    js_free_rt(rt, b->byte_code_buf);
+    if (b->vardefs) {
+        for(i = 0; i < b->arg_count + b->var_count; i++)
+            JS_FreeAtomRT(rt, b->vardefs[i].var_name);
+        js_free_rt(rt, b->vardefs);
+    }
+    js_free_rt(rt, b->pc2line_buf);
+    js_free_rt(rt, b->source);
+    b->byte_code_buf = NULL;
+    b->byte_code_len = 0;
+    b->vardefs = NULL;
+    b->pc2line_buf = NULL;
+    b->pc2line_len = 0;
+    b->source = NULL;
+    rt->lazy_stats.evictions++;
+}
+
+static void js_lazy_mark_stack(JSRuntime *rt, int on)
+{
+    JSStackFrame *sf;
+    for(sf = rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (js_class_has_bytecode(p->class_id))
+                p->u.func.function_bytecode->on_stack = on;
+        }
+    }
+}
+
+int JS_EvictFunctionBodies(JSRuntime *rt, int flags)
+{
+    struct list_head *el;
+    int count = 0;
+
+    if (rt->gc_phase != JS_GC_PHASE_NONE)
+        return 0;
+    js_lazy_mark_stack(rt, 1);
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        JSFunctionBytecode *b;
+        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
+            continue;
+        b = (JSFunctionBytecode *)gp;
+        /* generators and async functions keep a pc into their code while suspended */
+        if (!b->lazy_blob || !b->byte_code_buf || b->on_stack ||
+            b->func_kind != JS_FUNC_NORMAL)
+            continue;
+        if (b->called && !(flags & JS_EVICT_ALL)) {
+            b->called = 0;
+            continue;
+        }
+        b->called = 0;
+        js_lazy_evict(rt, b);
+        count++;
+    }
+    js_lazy_mark_stack(rt, 0);
+    return count;
+}
+
+void JS_GetLazyStats(JSRuntime *rt, JSLazyStats *stats)
+{
+    *stats = rt->lazy_stats;
+}
+#endif /* QJS_LAZY_FUNCTIONS */
 
 /*******************************************************************/
 /* runtime functions & objects */
@@ -42623,6 +43401,15 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_OBJ(this_val);
     if (js_class_has_bytecode(p->class_id)) {
         JSFunctionBytecode *b = p->u.func.function_bytecode;
+#ifdef QJS_LAZY_FUNCTIONS
+        if (b->lazy_blob) {
+            if (!b->byte_code_buf && js_lazy_load(ctx, b))
+                return JS_EXCEPTION;
+            /* the source is the record's tail; it is read again for each call */
+            if (!b->source && b->source_len > 0)
+                return js_lazy_source(ctx, b);
+        }
+#endif
         /* `b->source` must be pure ASCII or UTF-8 encoded */
         if (b->source)
             return JS_NewStringLen(ctx, b->source, b->source_len);

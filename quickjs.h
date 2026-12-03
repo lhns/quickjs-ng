@@ -1273,6 +1273,57 @@ JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst o
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                  int flags, JSSABTab *psab_tab);
+
+#ifdef QJS_LAZY_FUNCTIONS
+/* Lazy function bodies (embedded-browser patch).
+   JS_WRITE_OBJ_LAZY writes each function record with its length, so a reader can skip it.
+   JS_ReadObjectLazy() reads such a blob but keeps only a header for each nested function
+   (what closures and `name`/`length` need); the body (bytecode, variables, constants,
+   debug info) is read from `src` on the first call. The top-level function of a script or
+   module is read at once. JS_EvictFunctionBodies() drops bodies again; their constant pools
+   stay, so template objects and nested functions keep their identity.
+   `src->read` copies `len` bytes at `offset` of the blob that was passed to
+   JS_ReadObjectLazy() into `buf` and returns 0, or -1 if it cannot. `src->done` (optional) is
+   called after each body was read, also on failure. `src->release` is called exactly once,
+   when no function needs the blob any more (possibly before JS_ReadObjectLazy() returns).
+   As with JS_ReadObject(), the blob must come from a trusted writer, and so must every
+   later read. */
+#define JS_WRITE_OBJ_LAZY (1 << 6)
+typedef int JSLazyReadFunc(void *opaque, uint8_t *buf, uint32_t offset, uint32_t len);
+typedef void JSLazyDoneFunc(void *opaque);
+typedef void JSLazyFreeFunc(JSRuntime *rt, void *opaque);
+typedef struct JSLazySource {
+    JSLazyReadFunc *read;
+    JSLazyDoneFunc *done;
+    JSLazyFreeFunc *release;
+    void *opaque;
+    /* function records shorter than this many bytes are read at once */
+    uint32_t min_size;
+} JSLazySource;
+JS_EXTERN JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                    int flags, const JSLazySource *src);
+/* Drop the bodies of lazily read functions that were not called since the last pass (all of
+   them with JS_EVICT_ALL), except those of running functions, generators and async
+   functions. Returns how many were dropped. Must not be called during a GC. */
+#define JS_EVICT_ALL (1 << 0)
+JS_EXTERN int JS_EvictFunctionBodies(JSRuntime *rt, int flags);
+typedef struct JSLazyStats {
+    uint64_t stubs;      /* functions read as a header only */
+    uint64_t loads;      /* bodies read later */
+    uint64_t evictions;  /* bodies dropped */
+    uint64_t bytes_read; /* bytes the loads read from the store */
+} JSLazyStats;
+JS_EXTERN void JS_GetLazyStats(JSRuntime *rt, JSLazyStats *stats);
+/* With a store set, every script and module this runtime compiles (not direct eval) is
+   written with JS_WRITE_OBJ_LAZY | `write_flags` and read back with JS_ReadObjectLazy(), so
+   its nested functions start as headers. `store` gets the blob (valid during the call only)
+   and fills `src` to accept it, returning 0; it returns -1 to keep the compiled function as
+   it is. NULL turns this off. */
+typedef int JSLazyStoreFunc(JSContext *ctx, void *opaque, const uint8_t *blob, size_t len,
+                            JSLazySource *src);
+JS_EXTERN void JS_SetLazyCompile(JSRuntime *rt, JSLazyStoreFunc *store, void *opaque,
+                                 int write_flags);
+#endif
 /* instantiate and evaluate a bytecode function. Only used when
    reading a script or module with JS_ReadObject() */
 JS_EXTERN JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj);
