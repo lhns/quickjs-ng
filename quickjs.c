@@ -40661,6 +40661,15 @@ static JSValue JS_ReadArray(BCReaderState *s, int tag)
             if (ret < 0)
                 goto fail;
         }
+#ifdef QJS_LAZY_FUNCTIONS
+        {
+            JSObject *p = JS_VALUE_GET_OBJ(obj);
+            JSShapeProperty *prs = find_own_property1(p, JS_ATOM_length);
+            if (prs && js_update_property_flags(ctx, p, &prs, prs->flags &
+                                                ~(JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)))
+                goto fail;
+        }
+#endif
         JS_PreventExtensions(ctx, obj);
     }
     return obj;
@@ -41172,8 +41181,10 @@ static uint8_t *js_lazy_read(JSContext *ctx, JSFunctionBytecode *b,
     return buf;
 }
 
-static int js_lazy_load(JSContext *ctx, JSFunctionBytecode *b)
+static int js_lazy_load(JSContext *caller_ctx, JSFunctionBytecode *b)
 {
+    /* the body's objects and nested functions belong to the function's realm */
+    JSContext *ctx = b->realm ? b->realm : caller_ctx;
     JSLazyBlob *blob = b->lazy_blob;
     BCReaderState ss, *s = &ss;
     JSLazyCounts n;
