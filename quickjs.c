@@ -378,7 +378,8 @@ typedef struct JSArena {
 #define JS_PAGEMAP_LEVEL_BITS 10
 #define JS_PAGEMAP_DEPTH      1
 #endif
-#define JS_PAGEMAP_DIR_BITS (JS_PAGEMAP_ADDR_BITS - JS_ARENA_PAGE_BITS - \n                             JS_PAGEMAP_LEAF_BITS)
+#define JS_PAGEMAP_DIR_BITS (JS_PAGEMAP_ADDR_BITS - JS_ARENA_PAGE_BITS - \
+                             JS_PAGEMAP_LEAF_BITS)
 #define JS_PAGEMAP_CACHE 16 /* 64-bit: leaves found last, by region */
 
 typedef struct JSPageLeaf {
