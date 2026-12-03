@@ -1299,6 +1299,7 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p);
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
 #ifdef QJS_LAZY_FUNCTIONS
 static int js_lazy_load(JSContext *ctx, JSFunctionBytecode *b);
+static uint8_t *js_lazy_read(JSContext *ctx, JSLazyBlob *blob, uint32_t off, uint32_t len);
 static void js_lazy_blob_free(JSRuntime *rt, JSLazyBlob *blob);
 #endif
 #ifdef QJS_LAZY_FORCE
@@ -38199,21 +38200,26 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 /* Writes a freshly compiled function as lazy bytecode and reads it back through the
    runtime's store. Any failure keeps the compiled function: lazy bodies save memory, they
    are not needed to run. */
+static uint8_t *JS_WriteObject3(JSContext *ctx, size_t *psize, JSValueConst obj,
+                                int flags, JSSABTab *psab_tab, size_t *phead_len);
+
 static JSValue js_lazy_compile(JSContext *ctx, JSValue fun_obj)
 {
     JSRuntime *rt = ctx->rt;
     JSLazySource src;
     JSValue obj;
-    size_t len;
+    size_t len, head_len = 0;
     uint8_t *buf;
 
-    buf = JS_WriteObject(ctx, &len, fun_obj,
-                         JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_LAZY | rt->lazy_write_flags);
+    buf = JS_WriteObject3(ctx, &len, fun_obj,
+                          JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_LAZY | rt->lazy_write_flags,
+                          NULL, &head_len);
     if (!buf) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return fun_obj;
     }
     memset(&src, 0, sizeof(src));
+    src.head_len = head_len;
     if (rt->lazy_store(ctx, rt->lazy_store_opaque, buf, len, &src)) {
         js_free(ctx, buf);
         return fun_obj;
@@ -38226,6 +38232,47 @@ static JSValue js_lazy_compile(JSContext *ctx, JSValue fun_obj)
     }
     JS_FreeValue(ctx, fun_obj);
     return obj;
+}
+
+static JSValue JS_ReadObjectLazy2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                  int flags, const JSLazySource *src, bool resolve);
+
+/* A module is written with its record, so the store can serve a later load whole, and read
+   back as a new module def that replaces `m` (the caller frees `m`, which holds the compiled
+   function). Its imports are not resolved here: nothing looks modules up by name while both
+   exist. NULL keeps `m`. */
+static JSModuleDef *js_lazy_compile_module(JSContext *ctx, JSModuleDef *m)
+{
+    JSRuntime *rt = ctx->rt;
+    JSLazySource src;
+    JSValue obj;
+    JSModuleDef *m2;
+    size_t len, head_len = 0;
+    uint8_t *buf;
+
+    buf = JS_WriteObject3(ctx, &len, JS_MKPTR(JS_TAG_MODULE, m),
+                          JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_LAZY | rt->lazy_write_flags,
+                          NULL, &head_len);
+    if (!buf) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return NULL;
+    }
+    memset(&src, 0, sizeof(src));
+    src.head_len = head_len;
+    if (rt->lazy_store(ctx, rt->lazy_store_opaque, buf, len, &src)) {
+        js_free(ctx, buf);
+        return NULL;
+    }
+    obj = JS_ReadObjectLazy2(ctx, buf, len, JS_READ_OBJ_BYTECODE, &src, false);
+    js_free(ctx, buf);
+    if (JS_IsException(obj)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return NULL;
+    }
+    m2 = JS_VALUE_GET_PTR(obj);
+    /* the module list keeps it */
+    JS_FreeValue(ctx, obj);
+    return m2;
 }
 
 void JS_SetLazyCompile(JSRuntime *rt, JSLazyStoreFunc *store, void *opaque,
@@ -38359,11 +38406,26 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (JS_IsException(fun_obj))
         goto fail1;
 #ifdef QJS_LAZY_FUNCTIONS
-    if (ctx->rt->lazy_store && eval_type != JS_EVAL_TYPE_DIRECT)
-        fun_obj = js_lazy_compile(ctx, fun_obj);
+    if (ctx->rt->lazy_store && eval_type != JS_EVAL_TYPE_DIRECT) {
+        if (m) {
+            JSModuleDef *m2;
+            m->func_obj = fun_obj;
+            fun_obj = JS_UNDEFINED;
+            m2 = js_lazy_compile_module(ctx, m);
+            if (m2) {
+                js_free_module_def(ctx, m);
+                m = m2;
+            }
+        } else {
+            fun_obj = js_lazy_compile(ctx, fun_obj);
+        }
+    }
 #endif
     /* Could add a flag to avoid resolution if necessary */
     if (m) {
+#ifdef QJS_LAZY_FUNCTIONS
+        if (JS_IsUndefined(m->func_obj))
+#endif
         m->func_obj = fun_obj;
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
@@ -38625,6 +38687,19 @@ typedef enum BCTagEnum {
 #define BC_VERSION_LAZY (BC_VERSION | 0x40)
 #endif
 
+#ifdef QJS_LAZY_FUNCTIONS
+typedef struct JSLazyPendingFunc {
+    size_t pos; /* its header in dbuf */
+    JSFunctionBytecode *b;
+    int was_writing;
+} JSLazyPendingFunc;
+
+typedef struct JSLazyPending {
+    JSLazyPendingFunc *tab;
+    int count, size;
+} JSLazyPending;
+#endif
+
 typedef struct BCWriterState {
     JSContext *ctx;
     DynBuf dbuf;
@@ -38634,7 +38709,11 @@ typedef struct BCWriterState {
     bool allow_source;
     bool allow_debug;
 #ifdef QJS_LAZY_FUNCTIONS
-    bool lazy; /* sized function records (JS_WRITE_OBJ_LAZY) */
+    bool lazy; /* split function records (JS_WRITE_OBJ_LAZY) */
+    /* inside a function body: the nested functions whose bodies follow it */
+    struct JSLazyPending *lazy_pending;
+    /* where the top-level function's body ends (before the atom table is put in front) */
+    size_t lazy_head_end;
 #endif
     uint32_t first_atom;
     uint32_t *atom_to_idx;
@@ -38906,27 +38985,121 @@ static int JS_WriteBigInt(BCWriterState *s, JSValueConst obj)
 static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj);
 
 #ifdef QJS_LAZY_FUNCTIONS
-/* Flag bit of a sized function record. Layout after the tag:
-     u16 flags, u32 size (bytes after this field), u8 strict, atom name, counts, local count,
-     closure vars, [atom filename, line, column]                      <- header
-     vardefs, u32 cpool size, cpool, bytecode, [pc2line, source]      <- body
-   The header is what a function needs before its first call; the source comes last, so a
-   lazily read function finds it at the end of its record. */
+/* Flag bit of a split function record (JS_WRITE_OBJ_LAZY). A function is a header, where its
+   parent's constant pool (or the top level) holds it, and a body elsewhere in the blob:
+     header: u16 flags, u32 body offset, u32 body length, u32 tree end (offsets from the u16),
+             u8 strict, atom name, counts, closure vars, [atom filename, line, column]
+     body:   leb local count, leb cpool count, leb bytecode length, u8 debug, vardefs,
+             u32 cpool size, cpool, bytecode, [pc2line, source]
+   Bodies are laid out depth first: a function's body, then the bodies of the functions in
+   its constant pool, each followed by theirs. A body holds only its nested functions'
+   headers, so a lazy load reads just the function's own body. The tree end is where the last
+   nested body ends: a top-level reader skips there. The source comes last in a body, so a
+   lazily read function finds it at its body's end. */
 #define BC_FUNC_SIZED (1 << 12)
+#define BC_SIZED_BODY_OFF 2
+#define BC_SIZED_BODY_LEN 6
+#define BC_SIZED_TREE_END 10
 
-static void bc_patch_u32(BCWriterState *s, size_t pos)
+static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b)
 {
-    put_u32(s->dbuf.buf + pos, s->dbuf.size - pos - 4);
+    int local_count = b->vardefs ? b->arg_count + b->var_count : 0;
+    size_t cpool_pos;
+    uint32_t flags;
+    int idx, i;
+
+    bc_put_leb128(s, local_count);
+    bc_put_leb128(s, b->cpool_count);
+    bc_put_leb128(s, b->byte_code_len);
+    bc_put_u8(s, s->allow_debug);
+    for(i = 0; i < local_count; i++) {
+        JSVarDef *vd = &b->vardefs[i];
+        bc_put_atom(s, vd->var_name);
+        bc_put_leb128(s, vd->scope_level);
+        bc_put_leb128(s, vd->scope_next + 1);
+        flags = idx = 0;
+        bc_set_flags(&flags, &idx, vd->var_kind, 4);
+        bc_set_flags(&flags, &idx, vd->is_const, 1);
+        bc_set_flags(&flags, &idx, vd->is_lexical, 1);
+        bc_set_flags(&flags, &idx, vd->is_captured, 1);
+        bc_put_u8(s, flags);
+        if (vd->is_captured)
+            bc_put_leb128(s, vd->var_ref_idx);
+    }
+    cpool_pos = s->dbuf.size;
+    bc_put_u32(s, 0);
+    for(i = 0; i < b->cpool_count; i++) {
+        if (JS_WriteObjectRec(s, b->cpool[i]))
+            return -1;
+    }
+    if (s->dbuf.error)
+        return -1;
+    put_u32(s->dbuf.buf + cpool_pos, s->dbuf.size - cpool_pos - 4);
+    if (JS_WriteFunctionBytecode(s, b))
+        return -1;
+    if (s->allow_debug) {
+        bc_put_leb128(s, b->pc2line_len);
+        dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
+        if (s->allow_source && b->source) {
+            bc_put_leb128(s, b->source_len);
+            dbuf_put(&s->dbuf, b->source, b->source_len);
+        } else {
+            bc_put_leb128(s, 0);
+        }
+    }
+    return s->dbuf.error ? -1 : 0;
 }
 
+/* Writes the body of `b`, whose header starts at `pos`, then the bodies of its nested
+   functions, and fills in the header's offsets. */
+static int JS_WriteFunctionTree(BCWriterState *s, size_t pos, JSFunctionBytecode *b)
+{
+    JSLazyPending pend = { NULL, 0, 0 }, *outer = s->lazy_pending;
+    size_t body;
+    int i, done = 0, ret = -1;
+
+    if (!b->byte_code_buf && b->lazy_blob && js_lazy_load(s->ctx, b))
+        goto fail;
+    body = s->dbuf.size;
+    s->lazy_pending = &pend;
+    i = JS_WriteFunctionBody(s, b);
+    s->lazy_pending = outer;
+    if (i || s->dbuf.error)
+        goto fail;
+    put_u32(s->dbuf.buf + pos + BC_SIZED_BODY_OFF, body - pos);
+    put_u32(s->dbuf.buf + pos + BC_SIZED_BODY_LEN, s->dbuf.size - body);
+    if (!outer && !s->lazy_head_end)
+        s->lazy_head_end = s->dbuf.size;
+    while (done < pend.count) {
+        JSLazyPendingFunc *p = &pend.tab[done++];
+        i = JS_WriteFunctionTree(s, p->pos, p->b);
+        p->b->writing = p->was_writing;
+        if (i)
+            goto fail;
+    }
+    if (s->dbuf.error)
+        goto fail;
+    put_u32(s->dbuf.buf + pos + BC_SIZED_TREE_END, s->dbuf.size - pos);
+    ret = 0;
+ fail:
+    for(i = done; i < pend.count; i++)
+        pend.tab[i].b->writing = pend.tab[i].was_writing;
+    js_free(s->ctx, pend.tab);
+    return ret;
+}
+
+/* The header of `b`. Inside a body, its own body is written after that body (and pinned until
+   then); at the top level it follows at once. */
 static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
                                  uint32_t flags)
 {
-    size_t size_pos, cpool_pos;
+    JSLazyPending *pend = s->lazy_pending;
+    size_t pos = s->dbuf.size;
     int idx, i;
 
     bc_put_u16(s, flags | BC_FUNC_SIZED);
-    size_pos = s->dbuf.size;
+    bc_put_u32(s, 0);
+    bc_put_u32(s, 0);
     bc_put_u32(s, 0);
     bc_put_u8(s, b->is_strict_mode);
     bc_put_atom(s, b->func_name);
@@ -38936,9 +39109,6 @@ static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
     bc_put_leb128(s, b->stack_size);
     bc_put_leb128(s, b->var_ref_count);
     bc_put_leb128(s, b->closure_var_count);
-    bc_put_leb128(s, b->cpool_count);
-    bc_put_leb128(s, b->byte_code_len);
-    bc_put_leb128(s, b->vardefs ? b->arg_count + b->var_count : 0);
     for(i = 0; i < b->closure_var_count; i++) {
         JSClosureVar *cv = &b->closure_var[i];
         bc_put_atom(s, cv->var_name);
@@ -38955,44 +39125,18 @@ static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
         bc_put_leb128(s, b->line_num);
         bc_put_leb128(s, b->col_num);
     }
-    if (b->vardefs) {
-        for(i = 0; i < b->arg_count + b->var_count; i++) {
-            JSVarDef *vd = &b->vardefs[i];
-            bc_put_atom(s, vd->var_name);
-            bc_put_leb128(s, vd->scope_level);
-            bc_put_leb128(s, vd->scope_next + 1);
-            flags = idx = 0;
-            bc_set_flags(&flags, &idx, vd->var_kind, 4);
-            bc_set_flags(&flags, &idx, vd->is_const, 1);
-            bc_set_flags(&flags, &idx, vd->is_lexical, 1);
-            bc_set_flags(&flags, &idx, vd->is_captured, 1);
-            bc_put_u8(s, flags);
-            if (vd->is_captured)
-                bc_put_leb128(s, vd->var_ref_idx);
-        }
-    }
-    cpool_pos = s->dbuf.size;
-    bc_put_u32(s, 0);
-    for(i = 0; i < b->cpool_count; i++) {
-        if (JS_WriteObjectRec(s, b->cpool[i]))
-            return -1;
-    }
-    bc_patch_u32(s, cpool_pos);
-    if (JS_WriteFunctionBytecode(s, b))
-        return -1;
-    if (s->allow_debug) {
-        bc_put_leb128(s, b->pc2line_len);
-        dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
-        if (s->allow_source && b->source) {
-            bc_put_leb128(s, b->source_len);
-            dbuf_put(&s->dbuf, b->source, b->source_len);
-        } else {
-            bc_put_leb128(s, 0);
-        }
-    }
     if (s->dbuf.error)
         return -1;
-    bc_patch_u32(s, size_pos);
+    if (!pend)
+        return JS_WriteFunctionTree(s, pos, b);
+    if (js_resize_array(s->ctx, (void **)&pend->tab, sizeof(pend->tab[0]), &pend->size,
+                        pend->count + 1))
+        return -1;
+    pend->tab[pend->count].pos = pos;
+    pend->tab[pend->count].b = b;
+    pend->tab[pend->count].was_writing = b->writing;
+    pend->count++;
+    b->writing = 1;
     return 0;
 }
 #endif
@@ -39001,7 +39145,8 @@ static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
 static int JS_WriteFunctionTag1(BCWriterState *s, JSValueConst obj);
 
 /* Writing the constant pool can read nested bodies, which can run a GC; an eviction there
-   (only QJS_LAZY_STRESS evicts inside a GC) must not drop this body halfway. */
+   (only QJS_LAZY_STRESS evicts inside a GC) must not drop this body halfway. A nested header
+   in a split record is pinned by JS_WriteFunctionSized until its body is written. */
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
@@ -39009,6 +39154,8 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 
     if (!b->byte_code_buf && b->lazy_blob && js_lazy_load(s->ctx, b))
         return -1;
+    if (s->lazy && s->lazy_pending)
+        return JS_WriteFunctionTag1(s, obj);
     was_writing = b->writing;
     b->writing = 1;
     ret = JS_WriteFunctionTag1(s, obj);
@@ -39525,12 +39672,31 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
     return -1;
 }
 
+#ifdef QJS_LAZY_FUNCTIONS
+static uint8_t *JS_WriteObject3(JSContext *ctx, size_t *psize, JSValueConst obj,
+                                int flags, JSSABTab *psab_tab, size_t *phead_len);
+
 uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                          int flags, JSSABTab *psab_tab)
+{
+    return JS_WriteObject3(ctx, psize, obj, flags, psab_tab, NULL);
+}
+
+/* `*phead_len`: with JS_WRITE_OBJ_LAZY, the bytes from the start up to the end of the
+   top-level function's body (what JS_ReadObjectLazy() needs in its buffer). */
+static uint8_t *JS_WriteObject3(JSContext *ctx, size_t *psize, JSValueConst obj,
+                                int flags, JSSABTab *psab_tab, size_t *phead_len)
+#else
+uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
+                         int flags, JSSABTab *psab_tab)
+#endif
 {
     BCWriterState ss, *s = &ss;
     uint32_t h;
     DynBuf *d;
+#ifdef QJS_LAZY_FUNCTIONS
+    size_t body_size;
+#endif
 
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
@@ -39552,6 +39718,9 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
 
     if (JS_WriteObjectRec(s, obj))
         goto fail;
+#ifdef QJS_LAZY_FUNCTIONS
+    body_size = s->dbuf.size;
+#endif
     if (JS_WriteObjectAtoms(s))
         goto fail;
     js_object_list_end(ctx, &s->object_list);
@@ -39566,6 +39735,16 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     }
     // don't include version and checksum fields in checksum
     d = &s->dbuf;
+#ifdef QJS_LAZY_FUNCTIONS
+    if (phead_len) {
+        *phead_len = s->lazy_head_end ? d->size - body_size + s->lazy_head_end : d->size;
+    }
+    /* a lazy blob may be read from its head only; its store checks integrity */
+    if (s->lazy) {
+        put_u32(&d->buf[1], UINT32_MAX);
+        return d->buf;
+    }
+#endif
     h = bc_csum(&d->buf[5], d->size - 5);
     put_u32(&d->buf[1], h);
     return d->buf;
@@ -39602,6 +39781,7 @@ typedef struct BCReaderState {
     JSLazyBlob *lazy;  /* nested functions become headers with a locator */
     uint32_t base_off; /* offset of buf_start in the blob */
     int func_depth;    /* function records being read around this point */
+    bool no_resolve;   /* a module's imports stay unresolved (js_lazy_compile_module) */
 #endif
     /* object references */
     JSObject **objects;
@@ -40224,19 +40404,18 @@ static void bc_lazy_flags(JSFunctionBytecode *b, uint16_t v16, int *has_debug)
     *has_debug = bc_get_flags(v16, &idx, 1);
 }
 
-/* The counts of a sized record's header that its body needs. */
+/* The counts at the start of a split record's body. */
 typedef struct JSLazyCounts {
     int local_count;
     int cpool_count;
     int byte_code_len;
-    int has_debug;
+    uint8_t has_debug;
 } JSLazyCounts;
 
-/* Reads the body of a sized record into `b` and attaches it only once it is complete, so a
+/* Reads the body of a split record into `b` and attaches it only once it is complete, so a
    GC during the read sees a header without a body. On failure `b` is unchanged. A constant
    pool `b` already has (after an eviction) is skipped, not read again. */
-static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b,
-                               const JSLazyCounts *n)
+static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
 {
     JSContext *ctx = s->ctx;
     JSVarDef *vardefs = NULL;
@@ -40248,6 +40427,19 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b,
     uint32_t cpool_size, idx;
     uint8_t v8;
     JSAtom atom;
+    JSLazyCounts counts, *n = &counts;
+
+    if (bc_get_leb128_int(s, &n->local_count) ||
+        bc_get_leb128_int(s, &n->cpool_count) ||
+        bc_get_leb128_int(s, &n->byte_code_len) ||
+        bc_get_u8(s, &n->has_debug))
+        return -1;
+    if (n->local_count < 0 || n->cpool_count < 0 || n->byte_code_len < 0 ||
+        (n->local_count && n->local_count != b->arg_count + b->var_count) ||
+        (b->cpool && n->cpool_count != b->cpool_count)) {
+        JS_ThrowSyntaxError(ctx, "invalid function body");
+        return -1;
+    }
 
     if (n->local_count) {
         vardefs = js_mallocz(ctx, sizeof(*vardefs) * n->local_count);
@@ -40373,34 +40565,60 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b,
     return -1;
 }
 
-static int bc_skip_atom(BCReaderState *s)
+/* Reads the body of `b` at `off` (in the blob) of `len` bytes: from the buffer being read if
+   it holds the body, else through the blob's store. */
+static int JS_ReadFunctionBodyAt(BCReaderState *s, JSFunctionBytecode *b, uint32_t off,
+                                 uint32_t len)
 {
-    uint32_t v;
-    return bc_get_leb128(s, &v);
+    const uint8_t *start = s->buf_start, *ptr = s->ptr, *end = s->buf_end;
+    uint32_t base = s->base_off;
+    uint8_t *tmp = NULL;
+    int ret;
+
+    if (start && off >= base && (uint64_t)off - base + len <= (uint64_t)(end - start)) {
+        s->ptr = start + (off - base);
+        s->buf_end = s->ptr + len;
+    } else if (s->lazy) {
+        tmp = js_lazy_read(s->ctx, s->lazy, off, len);
+        if (!tmp)
+            return -1;
+        s->buf_start = s->ptr = tmp;
+        s->buf_end = tmp + len;
+        s->base_off = off;
+    } else {
+        bc_read_error_end(s);
+        return -1;
+    }
+    ret = JS_ReadFunctionBody(s, b);
+    if (!ret && s->ptr != s->buf_end) {
+        /* the body is attached and consistent; the record had trailing bytes */
+        JS_ThrowSyntaxError(s->ctx, "invalid function record size");
+        ret = -1;
+    }
+    s->buf_start = start;
+    s->ptr = ptr;
+    s->buf_end = end;
+    s->base_off = base;
+    js_free(s->ctx, tmp);
+    return ret;
 }
 
-/* A sized record from its u32 size on (`v16` is read). Nested functions of a lazy read
-   become headers that point at their record; everything else is read at once. */
+/* A split record from its u32 body offset on (`v16` is read). Nested functions of a lazy
+   read become headers that point at their body; everything else is read at once. */
 static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16)
 {
     JSContext *ctx = s->ctx;
     JSFunctionBytecode bc, *b;
     JSValue obj;
-    JSLazyCounts n;
-    const uint8_t *record_start = s->ptr - 2, *record_end;
-    uint32_t size, flags;
+    const uint8_t *record_start = s->ptr - 2, *head_end;
+    uint32_t body_off, body_len, tree_end, rec, flags;
     uint8_t v8;
-    int i, idx;
+    int i, idx, has_debug;
 
     memset(&bc, 0, sizeof(bc));
-    bc_lazy_flags(&bc, v16, &n.has_debug);
-    if (bc_get_u32(s, &size))
+    bc_lazy_flags(&bc, v16, &has_debug);
+    if (bc_get_u32(s, &body_off) || bc_get_u32(s, &body_len) || bc_get_u32(s, &tree_end))
         return JS_EXCEPTION;
-    if (s->buf_end - s->ptr < size) {
-        bc_read_error_end(s);
-        return JS_EXCEPTION;
-    }
-    record_end = s->ptr + size;
     if (bc_get_u8(s, &v8))
         return JS_EXCEPTION;
     bc.is_strict_mode = (v8 > 0);
@@ -40411,10 +40629,7 @@ static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16)
         bc_get_leb128_u16(s, &bc.defined_arg_count) ||
         bc_get_leb128_u16(s, &bc.stack_size) ||
         bc_get_leb128_u16(s, &bc.var_ref_count) ||
-        bc_get_leb128_u16(s, &bc.closure_var_count) ||
-        bc_get_leb128_int(s, &n.cpool_count) ||
-        bc_get_leb128_int(s, &n.byte_code_len) ||
-        bc_get_leb128_int(s, &n.local_count)) {
+        bc_get_leb128_u16(s, &bc.closure_var_count)) {
         JS_FreeAtom(ctx, bc.func_name);
         return JS_EXCEPTION;
     }
@@ -40447,28 +40662,43 @@ static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16)
         cv->is_lexical = bc_get_flags(flags, &idx, 1);
         cv->var_kind = bc_get_flags(flags, &idx, 4);
     }
-    if (n.has_debug) {
+    if (has_debug) {
         if (bc_get_atom(s, &b->filename) ||
             bc_get_leb128_int(s, &b->line_num) ||
             bc_get_leb128_int(s, &b->col_num))
             goto fail;
     }
+    head_end = s->ptr;
+    rec = s->base_off + (record_start - s->buf_start);
+    if (body_off < head_end - record_start || tree_end < body_off ||
+        (uint64_t)rec + body_off + body_len > UINT32_MAX) {
+        JS_ThrowSyntaxError(ctx, "invalid function record");
+        goto fail;
+    }
     if (s->lazy && s->func_depth > 0) {
         b->lazy_blob = s->lazy;
         s->lazy->ref_count++;
-        b->lazy_off = s->base_off + (record_start - s->buf_start);
-        b->lazy_len = record_end - record_start;
-        if (b->lazy_len >= s->lazy->src.min_size) {
-            s->ptr = record_end;
+        b->lazy_off = rec + body_off;
+        b->lazy_len = body_len;
+        if (body_len >= s->lazy->src.min_size) {
             ctx->rt->lazy_stats.stubs++;
             return obj;
         }
     }
-    if (JS_ReadFunctionBody(s, b, &n))
+    if (JS_ReadFunctionBodyAt(s, b, rec + body_off, body_len))
         goto fail;
-    if (s->ptr != record_end) {
-        JS_ThrowSyntaxError(ctx, "invalid function record size");
-        goto fail;
+    if (s->func_depth == 0) {
+        /* the top level: its nested bodies follow its own, skip them (a lazy read may have
+           only the blob's head) */
+        if (tree_end > s->buf_end - record_start) {
+            if (!s->lazy) {
+                bc_read_error_end(s);
+                goto fail;
+            }
+            s->ptr = s->buf_end;
+        } else {
+            s->ptr = record_start + tree_end;
+        }
     }
     return obj;
  fail:
@@ -40514,6 +40744,11 @@ static JSValue JS_ReadModule(BCReaderState *s)
             rme->attributes = JS_UNDEFINED;
             if (bc_get_atom(s, &rme->module_name))
                 goto fail;
+#ifdef QJS_LAZY_FUNCTIONS
+            /* resolved once the module is read whole (below) */
+            (void)pm;
+            continue;
+#endif
             // Resolves a module either from the cache or by requesting
             // it from the module loader. From cache is not ideal because
             // the module may not be the one it was a time of serialization
@@ -40595,6 +40830,20 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m->func_obj = JS_ReadObjectRec(s);
     if (JS_IsException(m->func_obj))
         goto fail;
+#ifdef QJS_LAZY_FUNCTIONS
+    /* Loading an import can read or compile a module that imports this one back (a cycle),
+       which resolves this one's imports by name: they must all be there by then. */
+    for(i = 0; i < m->req_module_entries_count && !s->no_resolve; i++) {
+        JSReqModuleEntry *rme = &m->req_module_entries[i];
+        if (!rme->module) {
+            rme->module = js_host_resolve_imported_module_atom(s->ctx, m->module_name,
+                                                               rme->module_name,
+                                                               rme->attributes);
+            if (!rme->module)
+                goto fail;
+        }
+    }
+#endif
     return obj;
  fail:
     if (m) {
@@ -41183,11 +41432,9 @@ static void js_lazy_blob_free(JSRuntime *rt, JSLazyBlob *blob)
     js_free_rt(rt, blob);
 }
 
-/* Reads the record of `b` from the store into a fresh buffer. */
-static uint8_t *js_lazy_read(JSContext *ctx, JSFunctionBytecode *b,
-                             uint32_t off, uint32_t len)
+/* Reads `len` bytes at `off` of the blob from its store into a fresh buffer. */
+static uint8_t *js_lazy_read(JSContext *ctx, JSLazyBlob *blob, uint32_t off, uint32_t len)
 {
-    JSLazyBlob *blob = b->lazy_blob;
     uint8_t *buf = js_malloc(ctx, max_int(len, 1));
     if (!buf)
         return NULL;
@@ -41206,78 +41453,36 @@ static int js_lazy_load(JSContext *caller_ctx, JSFunctionBytecode *b)
     JSContext *ctx = b->realm ? b->realm : caller_ctx;
     JSLazyBlob *blob = b->lazy_blob;
     BCReaderState ss, *s = &ss;
-    JSLazyCounts n;
-    uint16_t v16;
-    uint32_t size, v;
-    uint8_t v8;
-    uint8_t *buf;
-    int i, ret = -1;
+    int ret;
 
     if (!blob) {
         JS_ThrowInternalError(ctx, "function has no body");
         return -1;
     }
-    buf = js_lazy_read(ctx, b, b->lazy_off, b->lazy_len);
-    if (!buf)
-        goto done;
+    /* an empty window: the body (only its own; nested ones stay headers) comes from the store */
     memset(s, 0, sizeof(*s));
     s->ctx = ctx;
-    s->buf_start = s->ptr = buf;
-    s->buf_end = buf + b->lazy_len;
     s->allow_bytecode = true;
     s->first_atom = blob->first_atom;
     s->idx_to_atom = blob->atoms;
     s->idx_to_atom_count = blob->atom_count;
     s->lazy = blob;
-    s->base_off = b->lazy_off;
     s->func_depth = 1;
-    /* the header again, without keeping it */
-    if (bc_get_u16(s, &v16) || !(v16 & BC_FUNC_SIZED) || bc_get_u32(s, &size) ||
-        bc_get_u8(s, &v8) || bc_skip_atom(s))
-        goto bad;
-    for(i = 0; i < 6; i++) {
-        if (bc_get_leb128(s, &v))
-            goto bad;
-    }
-    if (bc_get_leb128_int(s, &n.cpool_count) ||
-        bc_get_leb128_int(s, &n.byte_code_len) ||
-        bc_get_leb128_int(s, &n.local_count))
-        goto bad;
-    for(i = 0; i < b->closure_var_count; i++) {
-        if (bc_skip_atom(s) || bc_get_leb128(s, &v) || bc_get_leb128(s, &v))
-            goto bad;
-    }
-    n.has_debug = (v16 >> 11) & 1;
-    if (n.has_debug && (bc_skip_atom(s) || bc_get_leb128(s, &v) || bc_get_leb128(s, &v)))
-        goto bad;
-    if (JS_ReadFunctionBody(s, b, &n))
-        goto free_buf;
-    if (s->ptr != s->buf_end) {
-        /* the body is attached and consistent; the record had trailing bytes */
-        JS_ThrowSyntaxError(ctx, "invalid function record size");
-        goto free_buf;
-    }
-    ctx->rt->lazy_stats.loads++;
-    ret = 0;
-    goto free_buf;
- bad:
-    if (!JS_HasException(ctx))
-        JS_ThrowSyntaxError(ctx, "invalid function record");
- free_buf:
+    ret = JS_ReadFunctionBodyAt(s, b, b->lazy_off, b->lazy_len);
+    if (!ret)
+        ctx->rt->lazy_stats.loads++;
     js_free(ctx, s->objects);
-    js_free(ctx, buf);
- done:
     if (blob->src.done)
         blob->src.done(blob->src.opaque);
     return ret;
 }
 
-/* The source of a lazily read function: the last source_len bytes of its record. */
+/* The source of a lazily read function: the last source_len bytes of its body. */
 static JSValue js_lazy_source(JSContext *ctx, JSFunctionBytecode *b)
 {
     JSValue str;
     uint32_t off = b->lazy_off + b->lazy_len - b->source_len;
-    uint8_t *buf = js_lazy_read(ctx, b, off, b->source_len);
+    uint8_t *buf = js_lazy_read(ctx, b->lazy_blob, off, b->source_len);
     if (b->lazy_blob->src.done)
         b->lazy_blob->src.done(b->lazy_blob->src.opaque);
     if (!buf)
@@ -41289,6 +41494,12 @@ static JSValue js_lazy_source(JSContext *ctx, JSFunctionBytecode *b)
 
 JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                           int flags, const JSLazySource *src)
+{
+    return JS_ReadObjectLazy2(ctx, buf, buf_len, flags, src, true);
+}
+
+static JSValue JS_ReadObjectLazy2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                                  int flags, const JSLazySource *src, bool resolve)
 {
     BCReaderState ss, *s = &ss;
     JSLazyBlob *blob;
@@ -41314,6 +41525,7 @@ JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     s->allow_bytecode = ((flags & JS_READ_OBJ_BYTECODE) != 0);
     s->first_atom = s->allow_bytecode ? JS_ATOM_END : 1;
     s->lazy = blob;
+    s->no_resolve = !resolve;
     if (JS_ReadObjectAtoms(s)) {
         obj = JS_EXCEPTION;
     } else {

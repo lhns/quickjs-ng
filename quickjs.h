@@ -1276,12 +1276,15 @@ JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_
 
 #ifdef QJS_LAZY_FUNCTIONS
 /* Lazy function bodies (embedded-browser patch).
-   JS_WRITE_OBJ_LAZY writes each function record with its length, so a reader can skip it.
-   JS_ReadObjectLazy() reads such a blob but keeps only a header for each nested function
-   (what closures and `name`/`length` need); the body (bytecode, variables, constants,
-   debug info) is read from `src` on the first call. The top-level function of a script or
-   module is read at once. JS_EvictFunctionBodies() drops bodies again; their constant pools
-   stay, so template objects and nested functions keep their identity.
+   JS_WRITE_OBJ_LAZY splits each function into a header and a body (its own code, variables,
+   constants and debug info; nested functions appear there as headers only), the bodies laid
+   out after the top-level function's. JS_ReadObjectLazy() reads such a blob but keeps only a
+   header for each nested function (what closures and `name`/`length` need); its body is read
+   from `src` on the first call, and only that body. The top-level function of a script or
+   module is read at once. `buf` needs to hold only the blob's head (`src->head_len` bytes,
+   which the lazy compile hook is given): what lies past it is read through `src`.
+   JS_EvictFunctionBodies() drops bodies again; their constant pools stay, so template
+   objects and nested functions keep their identity.
    `src->read` copies `len` bytes at `offset` of the blob that was passed to
    JS_ReadObjectLazy() into `buf` and returns 0, or -1 if it cannot. `src->done` (optional) is
    called after each body was read, also on failure. `src->release` is called exactly once,
@@ -1297,8 +1300,11 @@ typedef struct JSLazySource {
     JSLazyDoneFunc *done;
     JSLazyFreeFunc *release;
     void *opaque;
-    /* function records shorter than this many bytes are read at once */
+    /* function bodies shorter than this many bytes are read at once */
     uint32_t min_size;
+    /* set for JSLazyStoreFunc: the bytes from the blob's start to the end of its top-level
+       function's body, all JS_ReadObjectLazy() needs in `buf` */
+    uint32_t head_len;
 } JSLazySource;
 JS_EXTERN JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                     int flags, const JSLazySource *src);
