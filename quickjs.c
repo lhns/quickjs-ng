@@ -39277,6 +39277,11 @@ static int JS_WriteModule(BCWriterState *s, JSValueConst obj)
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         bc_put_atom(s, rme->module_name);
+#ifdef QJS_LAZY_FUNCTIONS
+        /* import attributes (`with { type: ... }`): a lazy blob is a whole module */
+        if (s->lazy && JS_WriteObjectRec(s, rme->attributes))
+            return -1;
+#endif
     }
 
     bc_put_leb128(s, m->export_entries_count);
@@ -39782,6 +39787,7 @@ typedef struct BCReaderState {
     uint32_t base_off; /* offset of buf_start in the blob */
     int func_depth;    /* function records being read around this point */
     bool no_resolve;   /* a module's imports stay unresolved (js_lazy_compile_module) */
+    bool lazy_format;  /* the blob was written with JS_WRITE_OBJ_LAZY */
 #endif
     /* object references */
     JSObject **objects;
@@ -40745,6 +40751,13 @@ static JSValue JS_ReadModule(BCReaderState *s)
             if (bc_get_atom(s, &rme->module_name))
                 goto fail;
 #ifdef QJS_LAZY_FUNCTIONS
+            if (s->lazy_format) {
+                rme->attributes = JS_ReadObjectRec(s);
+                if (JS_IsException(rme->attributes)) {
+                    rme->attributes = JS_UNDEFINED;
+                    goto fail;
+                }
+            }
             /* resolved once the module is read whole (below) */
             (void)pm;
             continue;
@@ -41301,6 +41314,7 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
     if (bc_get_u8(s, &v8))
         return -1;
 #ifdef QJS_LAZY_FUNCTIONS
+    s->lazy_format = (v8 == BC_VERSION_LAZY);
     if (v8 != BC_VERSION && v8 != BC_VERSION_LAZY) {
 #else
     if (v8 != BC_VERSION) {
