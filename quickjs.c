@@ -2321,7 +2321,6 @@ static void arena_page_release(JSRuntime *rt, JSArena *ar)
     uintptr_t page = (uintptr_t)ar >> JS_ARENA_PAGE_BITS;
     pagemap_set(pagemap_leaf(rt, page, false), page, false);
     s->n_pages--;
-    rt->malloc_state.malloc_size -= JS_ARENA_PAGE_SIZE_ + MALLOC_OVERHEAD;
     JS_ARENA_UNPOISON(ar, JS_ARENA_PAGE_SIZE_);
     s->pf.page_free(s->pf_opaque, ar);
 }
@@ -2354,7 +2353,6 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
     }
     pagemap_set(leaf, page, true);
     s->n_pages++;
-    rt->malloc_state.malloc_size += JS_ARENA_PAGE_SIZE_ + MALLOC_OVERHEAD;
     block_size = arena_block_size_of(block_size_idx);
     ar->block_size = block_size;
     ar->block_size_idx = block_size_idx;
@@ -2437,14 +2435,15 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
     return rt->mf.js_malloc_usable_size(ptr);
 }
 
-/* what a block costs in malloc_size: a large block its usable size and the
-   backing allocator's overhead; an arena block nothing, as its page is
-   charged whole while the runtime holds it (free slots included), so
-   malloc_size and the GC threshold see the memory the runtime takes */
+/* what a block costs in malloc_size: an arena block its class size, a large
+   block its usable size and the backing allocator's overhead. Free slots
+   are not counted, as with the header arenas: charging whole pages would
+   keep the GC threshold up after a collection that leaves pages part
+   used, and delay the next one. */
 static size_t js_arena_charge(JSRuntime *rt, const void *ptr)
 {
     if (arena_owns(rt, ptr))
-        return 0;
+        return arena_of(ptr)->block_size;
     return rt->mf.js_malloc_usable_size(ptr) + MALLOC_OVERHEAD;
 }
 
