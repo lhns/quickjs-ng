@@ -888,6 +888,7 @@ typedef struct JSFunctionBytecode {
     uint8_t is_sized : 1;
     uint8_t called : 1; /* called since the last eviction pass */
     uint8_t on_stack : 1; /* only during an eviction pass */
+    uint8_t writing : 1; /* being written: its body must stay (a GC may evict) */
 #endif
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
@@ -38996,16 +38997,34 @@ static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
 }
 #endif
 
+#ifdef QJS_LAZY_FUNCTIONS
+static int JS_WriteFunctionTag1(BCWriterState *s, JSValueConst obj);
+
+/* Writing the constant pool can read nested bodies, which can run a GC; an eviction there
+   (only QJS_LAZY_STRESS evicts inside a GC) must not drop this body halfway. */
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
+{
+    JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
+    int ret, was_writing;
+
+    if (!b->byte_code_buf && b->lazy_blob && js_lazy_load(s->ctx, b))
+        return -1;
+    was_writing = b->writing;
+    b->writing = 1;
+    ret = JS_WriteFunctionTag1(s, obj);
+    b->writing = was_writing;
+    return ret;
+}
+
+static int JS_WriteFunctionTag1(BCWriterState *s, JSValueConst obj)
+#else
+static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
+#endif
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
     uint32_t flags;
     int idx, i;
 
-#ifdef QJS_LAZY_FUNCTIONS
-    if (!b->byte_code_buf && b->lazy_blob && js_lazy_load(s->ctx, b))
-        return -1;
-#endif
     bc_put_u8(s, BC_TAG_FUNCTION_BYTECODE);
     flags = idx = 0;
     bc_set_flags(&flags, &idx, b->has_prototype, 1);
@@ -41363,7 +41382,7 @@ int JS_EvictFunctionBodies(JSRuntime *rt, int flags)
             continue;
         b = (JSFunctionBytecode *)gp;
         /* generators and async functions keep a pc into their code while suspended */
-        if (!b->lazy_blob || !b->byte_code_buf || b->on_stack ||
+        if (!b->lazy_blob || !b->byte_code_buf || b->on_stack || b->writing ||
             b->func_kind != JS_FUNC_NORMAL)
             continue;
         if (b->called && !(flags & JS_EVICT_ALL)) {
