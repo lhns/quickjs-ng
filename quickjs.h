@@ -520,6 +520,28 @@ JS_EXTERN void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
    used to check stack overflow. */
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
+#ifdef QJS_COMPACT_ARENA
+/* Compact arenas (embedded-browser patch): blocks up to 512 bytes come from
+   pages of JS_ARENA_PAGE_SIZE bytes aligned to JS_ARENA_PAGE_SIZE, without a
+   header per block. page_alloc returns such a page or NULL; page_free gets it
+   back. Until they are set, every block goes to the JSMallocFunctions
+   allocator; JS_NewRuntime sets aligned system pages unless this thread
+   has defaults (JS_SetArenaPageDefaults). They can be set only
+   while the runtime holds no page (returns -1 otherwise). */
+#define JS_ARENA_PAGE_SIZE 4096
+typedef struct JSArenaPageFunctions {
+    void *(*page_alloc)(void *opaque);
+    void (*page_free)(void *opaque, void *page);
+} JSArenaPageFunctions;
+JS_EXTERN int JS_SetArenaPageFunctions(JSRuntime *rt,
+                                       const JSArenaPageFunctions *pf,
+                                       void *opaque);
+/* The page functions JS_NewRuntime2 gives the runtimes this thread creates
+   from now on (NULL: none), for embedders that cannot reach the runtime
+   before its first allocations. */
+JS_EXTERN void JS_SetArenaPageDefaults(const JSArenaPageFunctions *pf,
+                                       void *opaque);
+#endif
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
