@@ -34002,7 +34002,7 @@ void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c)
     X(slots_fn) X(slots_str) X(slots_tmpl) X(slots_obj) X(slots_other) \
     X(str_bytes) X(tmpl_bytes) X(tmpl_cooked_str_bytes) X(tmpl_raw_str_bytes) \
     X(tmpl_evicted) X(tmpl_evicted_bytes) X(tmpl_free) X(tmpl_free_bytes) \
-    X(tmpl_pinned_strong) X(tmpl_pinned_weak) X(tmpl_shape_bytes) \
+    X(tmpl_pinned_strong) X(tmpl_pinned_weak) X(tmpl_shape_bytes) \n    X(tmpl_raw_strs) X(tmpl_raw_same) X(tmpl_raw_same_bytes) \
     X(str_free) X(str_free_bytes) \
     X(fn_free) X(fn_free_stubs) X(fn_free_header_bytes) X(fn_free_pool_bytes) \
     X(fn_free_body_bytes) X(pool_arrays_free_bytes) \
@@ -34102,6 +34102,47 @@ static void cts_drop_atom(CTSState *st, JSAtom a)
         st->drop_refs[a]++;
 }
 
+/* A string property of `p` by atom, or JS_UNDEFINED */
+static JSValue cts_prop(JSObject *p, JSAtom atom)
+{
+    JSShapeProperty *prs = get_shape_prop(p->shape);
+    int i;
+    for(i = 0; i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == atom && !(prs->flags & JS_PROP_TMASK))
+            return p->prop[i].u.value;
+    }
+    return JS_UNDEFINED;
+}
+
+/* raw strings equal to their cooked string, which one string could serve (bytes: the raw
+   string's, when only the raw array holds it) */
+static void cts_raw_same(JSCodeToStore *c, JSObject *p, JSObject *raw)
+{
+    JSShapeProperty *prs = get_shape_prop(raw->shape);
+    int i;
+    for(i = 0; i < raw->shape->prop_count; i++, prs++) {
+        JSValue rv, cv;
+        JSString *r, *k;
+        if (!__JS_AtomIsTaggedInt(prs->atom) || (prs->flags & JS_PROP_TMASK))
+            continue;
+        rv = raw->prop[i].u.value;
+        if (JS_VALUE_GET_TAG(rv) != JS_TAG_STRING)
+            continue;
+        c->tmpl_raw_strs++;
+        cv = cts_prop(p, prs->atom);
+        if (JS_VALUE_GET_TAG(cv) != JS_TAG_STRING)
+            continue;
+        r = JS_VALUE_GET_STRING(rv);
+        k = JS_VALUE_GET_STRING(cv);
+        if (r == k || (r->len == k->len && r->is_wide_char == k->is_wide_char &&
+                       !memcmp(str8(r), str8(k), r->len << r->is_wide_char))) {
+            c->tmpl_raw_same++;
+            if (r != k && JS_REF_COUNT(r) == 1)
+                c->tmpl_raw_same_bytes += sizeof(*r) + (r->len << r->is_wide_char) + 1 - r->is_wide_char;
+        }
+    }
+}
+
 /* A template object in a pool that goes (`p` is the cooked array) */
 static bool cts_template(CTSState *st, JSObject *p, bool goes)
 {
@@ -34118,6 +34159,8 @@ static bool cts_template(CTSState *st, JSObject *p, bool goes)
     c->tmpl_cooked_str_bytes += (int64_t)round(cooked);
     c->tmpl_raw_str_bytes += (int64_t)round(rawb);
     c->tmpl_shape_bytes += cts_shape_bytes(p) + (raw ? cts_shape_bytes(raw) : 0);
+    if (raw)
+        cts_raw_same(c, p, raw);
     if (!goes)
         return false;
     c->tmpl_evicted++;
