@@ -628,6 +628,31 @@ typedef struct JSMemoryUsage {
 JS_EXTERN void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s);
 JS_EXTERN void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt);
 
+#ifdef QJS_CODE_CENSUS
+/* Code memory by category (embedded-browser patch, off unless QJS_CODE_CENSUS): the
+   function headers, what hangs off them and the atoms, split by who refers to them. Sizes
+   are this build's struct sizes; `*_chars` is characters plus the terminator. */
+typedef struct JSCodeCensus {
+    int64_t header_size, vardef_size, closure_var_size, atom_header_size; /* sizeof */
+    int64_t func_count;         /* function headers */
+    int64_t func_loaded;        /* of them with code in RAM */
+    int64_t closure_var_count;  /* 8 B each on 32-bit */
+    int64_t vardef_count;       /* of loaded bodies */
+    int64_t cpool_slots;        /* JSValue each */
+    int64_t cpool_str_count, cpool_str_bytes; /* non-atom strings in constant pools */
+    int64_t code_bytes, pc2line_bytes, source_bytes; /* resident */
+    int64_t body_bytes, body_peak; /* lazy bodies in RAM now, and their high-water mark */
+    int64_t blob_count, blob_atom_entries, blob_table_bytes; /* lazy blobs' atom tables */
+    int64_t atom_table_bytes;   /* atom array and hash table */
+    int64_t atom_builtin_count, atom_builtin_chars; /* predefined atoms */
+    int64_t atom_code_count, atom_code_chars;   /* referenced by function code or blobs */
+    int64_t atom_other_count, atom_other_chars; /* all the others */
+    int64_t marks_failed;       /* out of memory: no code/other split */
+} JSCodeCensus;
+JS_EXTERN void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c);
+#endif
+
+
 /* atom support */
 #define JS_ATOM_NULL 0
 

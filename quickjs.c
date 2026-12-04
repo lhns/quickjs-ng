@@ -449,6 +449,10 @@ struct JSRuntime {
     struct list_head tmp_obj_list; /* used during GC */
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
+#ifdef QJS_CODE_CENSUS
+    int64_t code_body_bytes; /* resident bodies of lazy functions (js_code_body_bytes) */
+    int64_t code_body_peak;  /* high-water mark of code_body_bytes */
+#endif
 #ifdef QJS_LAZY_FUNCTIONS
     JSLazyStats lazy_stats;
     JSLazyStoreFunc *lazy_store;
@@ -33779,6 +33783,154 @@ static void free_bytecode_atoms(JSRuntime *rt,
     }
 }
 
+#ifdef QJS_CODE_CENSUS
+/* Code memory census (embedded-browser patch, docs/js/flash-code.md chunk 0). Walks every
+   function header and, from the atom table, splits the atoms into those code refers to (a
+   function's name, file, variables, closure variables, atom operands, and the atom table of
+   a lazy blob, which holds a reference to every atom its bodies use) and the others. */
+static void census_mark_atom(JSRuntime *rt, uint8_t *marks, JSAtom atom)
+{
+    if (marks && !__JS_AtomIsTaggedInt(atom) && atom < (uint32_t)rt->atom_size)
+        marks[atom >> 3] |= 1 << (atom & 7);
+}
+
+void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c)
+{
+    struct list_head *el;
+    double str_count = 0, str_size = 0;
+    uint8_t *marks;
+#ifdef QJS_LAZY_FUNCTIONS
+    JSLazyBlob **blobs = NULL;
+    int blob_count = 0, blob_cap = 0;
+#endif
+    int i;
+
+    memset(c, 0, sizeof(*c));
+    c->header_size = sizeof(JSFunctionBytecode);
+    c->vardef_size = sizeof(JSVarDef);
+    c->closure_var_size = sizeof(JSClosureVar);
+    c->atom_header_size = sizeof(JSString);
+    c->body_bytes = rt->code_body_bytes;
+    c->body_peak = rt->code_body_peak;
+    marks = js_mallocz_rt(rt, (rt->atom_size >> 3) + 1); /* one bit per atom */
+    c->marks_failed = marks == NULL;
+
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        JSFunctionBytecode *b;
+        if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
+            continue;
+        b = (JSFunctionBytecode *)gp;
+        c->func_count++;
+        census_mark_atom(rt, marks, b->func_name);
+        census_mark_atom(rt, marks, b->filename);
+        c->closure_var_count += b->closure_var_count;
+        for(i = 0; i < b->closure_var_count; i++)
+            census_mark_atom(rt, marks, b->closure_var[i].var_name);
+        if (b->cpool) {
+            c->cpool_slots += b->cpool_count;
+            for(i = 0; i < b->cpool_count; i++) {
+                JSValue val = b->cpool[i];
+                if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
+                    JSString *str = JS_VALUE_GET_STRING(val);
+                    if (!str->atom_type) {
+                        double rc = JS_REF_COUNT(str);
+                        str_count += 1 / rc;
+                        str_size += (sizeof(*str) + (str->len << str->is_wide_char) +
+                                     1 - str->is_wide_char) / rc;
+                    }
+                }
+            }
+        }
+        if (b->byte_code_buf) {
+            int pos = 0, len, op;
+            c->func_loaded++;
+            c->code_bytes += b->byte_code_len;
+            while (pos < b->byte_code_len) {
+                const JSOpCode *oi;
+                op = b->byte_code_buf[pos];
+                oi = &short_opcode_info(op);
+                len = oi->size;
+                switch(oi->fmt) {
+                case OP_FMT_atom:
+                case OP_FMT_atom_u8:
+                case OP_FMT_atom_u16:
+                case OP_FMT_atom_label_u8:
+                case OP_FMT_atom_label_u16:
+                    if (pos + 1 + 4 <= b->byte_code_len)
+                        census_mark_atom(rt, marks, get_u32(b->byte_code_buf + pos + 1));
+                    break;
+                default:
+                    break;
+                }
+                pos += len;
+            }
+        }
+        if (b->vardefs) {
+            c->vardef_count += b->arg_count + b->var_count;
+            for(i = 0; i < b->arg_count + b->var_count; i++)
+                census_mark_atom(rt, marks, b->vardefs[i].var_name);
+        }
+        if (b->pc2line_buf)
+            c->pc2line_bytes += b->pc2line_len;
+        if (b->source)
+            c->source_bytes += b->source_len + 1;
+#ifdef QJS_LAZY_FUNCTIONS
+        if (b->lazy_blob) {
+            JSLazyBlob *blob = b->lazy_blob;
+            int j;
+            for(j = 0; j < blob_count && blobs[j] != blob; j++)
+                ;
+            if (j == blob_count) {
+                if (blob_count == blob_cap) {
+                    int ncap = blob_cap ? blob_cap * 2 : 256;
+                    JSLazyBlob **nb = js_realloc_rt(rt, blobs, ncap * sizeof(*blobs));
+                    if (nb) {
+                        blobs = nb;
+                        blob_cap = ncap;
+                    }
+                }
+                if (blob_count < blob_cap) {
+                    blobs[blob_count++] = blob;
+                    c->blob_count++;
+                    c->blob_atom_entries += blob->atom_count;
+                    c->blob_table_bytes += (int64_t)blob->atom_count * sizeof(JSAtom);
+                    for(i = 0; i < (int)blob->atom_count; i++)
+                        census_mark_atom(rt, marks, blob->atoms[i]);
+                }
+            }
+        }
+#endif
+    }
+#ifdef QJS_LAZY_FUNCTIONS
+    js_free_rt(rt, blobs);
+#endif
+    c->cpool_str_count = round(str_count);
+    c->cpool_str_bytes = round(str_size);
+
+    c->atom_table_bytes = sizeof(rt->atom_array[0]) * rt->atom_size +
+        sizeof(rt->atom_hash[0]) * rt->atom_hash_size;
+    for(i = 0; i < rt->atom_size; i++) {
+        JSAtomStruct *p = rt->atom_array[i];
+        int64_t chars;
+        if (atom_is_free(p))
+            continue;
+        chars = (p->len << p->is_wide_char) + 1 - p->is_wide_char;
+        if (i < JS_ATOM_END) {
+            c->atom_builtin_count++;
+            c->atom_builtin_chars += chars;
+        } else if (marks && (marks[i >> 3] >> (i & 7) & 1)) {
+            c->atom_code_count++;
+            c->atom_code_chars += chars;
+        } else {
+            c->atom_other_count++;
+            c->atom_other_chars += chars;
+        }
+    }
+    js_free_rt(rt, marks);
+}
+#endif /* QJS_CODE_CENSUS */
+
 #ifndef QJS_DISABLE_PARSER
 
 static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
@@ -37874,9 +38026,40 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #endif // QJS_DISABLE_PARSER
 
+#if defined(QJS_CODE_CENSUS) && defined(QJS_LAZY_FUNCTIONS)
+/* Bytes a function body holds in RAM: code, line table, variable definitions, source. */
+static int64_t js_code_body_bytes(const JSFunctionBytecode *b)
+{
+    int64_t n = 0;
+    if (b->byte_code_buf)
+        n += b->byte_code_len;
+    if (b->pc2line_buf)
+        n += b->pc2line_len;
+    if (b->vardefs)
+        n += (int64_t)(b->arg_count + b->var_count) * sizeof(*b->vardefs);
+    if (b->source)
+        n += b->source_len + 1;
+    return n;
+}
+
+static void js_census_body(JSRuntime *rt, int64_t delta)
+{
+    rt->code_body_bytes += delta;
+    if (rt->code_body_bytes > rt->code_body_peak)
+        rt->code_body_peak = rt->code_body_bytes;
+}
+#else
+#define js_census_body(rt, delta) ((void)0)
+#endif
+
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 {
     int i;
+
+#if defined(QJS_CODE_CENSUS) && defined(QJS_LAZY_FUNCTIONS)
+    if (b->lazy_blob && b->byte_code_buf)
+        js_census_body(rt, -js_code_body_bytes(b));
+#endif
 
     if (b->byte_code_buf)
         free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
@@ -41304,6 +41487,9 @@ static int JS_ReadFunctionBodyAt(BCReaderState *s, JSFunctionBytecode *b, uint32
     uint32_t base = s->base_off;
     uint8_t *tmp = NULL;
     int ret;
+#ifdef QJS_CODE_CENSUS
+    bool had_code = b->byte_code_buf != NULL;
+#endif
 
     if (start && off >= base && (uint64_t)off - base + len <= (uint64_t)(data_end - start)) {
         s->ptr = start + (off - base);
@@ -41322,6 +41508,11 @@ static int JS_ReadFunctionBodyAt(BCReaderState *s, JSFunctionBytecode *b, uint32
         return -1;
     }
     ret = JS_ReadFunctionBody(s, b);
+#ifdef QJS_CODE_CENSUS
+    /* attached even when the record then proves inconsistent: the free will subtract it */
+    if (b->lazy_blob && b->byte_code_buf && !had_code)
+        js_census_body(s->ctx->rt, js_code_body_bytes(b));
+#endif
     if (!ret && s->ptr != s->buf_end) {
         /* the body is attached and consistent; the record had trailing bytes */
         JS_ThrowSyntaxError(s->ctx, "invalid function record size");
@@ -42299,6 +42490,7 @@ static JSValue JS_ReadObjectLazy2(JSContext *ctx, const uint8_t *buf, size_t buf
 static void js_lazy_evict(JSRuntime *rt, JSFunctionBytecode *b)
 {
     int i;
+    js_census_body(rt, -js_code_body_bytes(b));
     free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
     js_free_rt(rt, b->byte_code_buf);
     if (b->vardefs) {
