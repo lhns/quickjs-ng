@@ -34002,7 +34002,8 @@ void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c)
     X(slots_fn) X(slots_str) X(slots_tmpl) X(slots_obj) X(slots_other) \
     X(str_bytes) X(tmpl_bytes) X(tmpl_cooked_str_bytes) X(tmpl_raw_str_bytes) \
     X(tmpl_evicted) X(tmpl_evicted_bytes) X(tmpl_free) X(tmpl_free_bytes) \
-    X(tmpl_pinned_strong) X(tmpl_pinned_weak) X(tmpl_shape_bytes) \n    X(tmpl_raw_strs) X(tmpl_raw_same) X(tmpl_raw_same_bytes) \
+    X(tmpl_pinned_strong) X(tmpl_pinned_weak) X(tmpl_shape_bytes) \
+    X(tmpl_raw_strs) X(tmpl_raw_same) X(tmpl_raw_same_bytes) \
     X(str_free) X(str_free_bytes) \
     X(fn_free) X(fn_free_stubs) X(fn_free_header_bytes) X(fn_free_pool_bytes) \
     X(fn_free_body_bytes) X(pool_arrays_free_bytes) \
