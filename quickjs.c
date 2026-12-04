@@ -33809,35 +33809,41 @@ static void census_add_string(JSValue val, double *count, double *size)
     *size += (sizeof(*str) + (str->len << str->is_wide_char) + 1 - str->is_wide_char) / rc;
 }
 
-/* The elements of a fast array that are strings; returns the array's own bytes. */
-static int64_t census_array_strings(JSObject *p, double *count, double *size)
-{
-    int i;
-    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array)
-        return 0;
-    for(i = 0; i < (int)p->u.array.count; i++)
-        census_add_string(p->u.array.u.values[i], count, size);
-    return sizeof(JSObject) + (int64_t)p->u.array.count * sizeof(JSValue);
-}
-
-/* A constant pool's template object (a tagged template's strings array): its cooked strings,
-   those of its `raw` array, and the two arrays' bytes. */
-static void census_template(JSObject *p, JSCodeCensus *c, double *count, double *size)
+/* The string values among an object's own properties (a frozen array keeps its elements as
+   properties); returns the bytes of the object, its property array included. */
+static int64_t census_object_strings(JSObject *p, double *count, double *size, bool follow_raw)
 {
     JSShape *sh = p->shape;
     JSShapeProperty *prs = get_shape_prop(sh);
-    int64_t bytes = census_array_strings(p, count, size);
+    int64_t bytes = sizeof(JSObject);
     int i;
-    if (!bytes)
-        return;
-    for(i = 0; i < sh->prop_count; i++, prs++) {
-        JSValue v = p->prop[i].u.value;
-        if (prs->atom == JS_ATOM_raw && !(prs->flags & JS_PROP_TMASK) &&
-            JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
-            bytes += census_array_strings(JS_VALUE_GET_OBJ(v), count, size);
+    if (p->fast_array && p->class_id == JS_CLASS_ARRAY) {
+        for(i = 0; i < (int)p->u.array.count; i++)
+            census_add_string(p->u.array.u.values[i], count, size);
+        bytes += (int64_t)p->u.array.count * sizeof(JSValue);
     }
+    if (p->prop)
+        bytes += (int64_t)sh->prop_size * sizeof(*p->prop);
+    for(i = 0; i < sh->prop_count; i++, prs++) {
+        JSValue v;
+        if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK))
+            continue;
+        v = p->prop[i].u.value;
+        census_add_string(v, count, size);
+        if (follow_raw && prs->atom == JS_ATOM_raw && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
+            bytes += census_object_strings(JS_VALUE_GET_OBJ(v), count, size, false);
+    }
+    return bytes;
+}
+
+/* A constant pool's template object (a tagged template's strings array): its cooked strings,
+   those of its `raw` array, and the two arrays' bytes (their shapes apart). */
+static void census_template(JSObject *p, JSCodeCensus *c, double *count, double *size)
+{
+    if (p->class_id != JS_CLASS_ARRAY)
+        return;
     c->cpool_tmpl_count++;
-    c->cpool_tmpl_bytes += bytes;
+    c->cpool_tmpl_bytes += census_object_strings(p, count, size, true);
 }
 
 const int64_t *JS_CodeBodyBytesPtr(JSRuntime *rt)
