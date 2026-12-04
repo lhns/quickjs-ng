@@ -33794,6 +33794,57 @@ static void census_mark_atom(JSRuntime *rt, uint8_t *marks, JSAtom atom)
         marks[atom >> 3] |= 1 << (atom & 7);
 }
 
+/* A non-atom string held by a constant pool (fractionally, when shared). */
+static void census_add_string(JSValue val, double *count, double *size)
+{
+    JSString *str;
+    double rc;
+    if (JS_VALUE_GET_TAG(val) != JS_TAG_STRING)
+        return;
+    str = JS_VALUE_GET_STRING(val);
+    if (str->atom_type)
+        return;
+    rc = JS_REF_COUNT(str);
+    *count += 1 / rc;
+    *size += (sizeof(*str) + (str->len << str->is_wide_char) + 1 - str->is_wide_char) / rc;
+}
+
+/* The elements of a fast array that are strings; returns the array's own bytes. */
+static int64_t census_array_strings(JSObject *p, double *count, double *size)
+{
+    int i;
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array)
+        return 0;
+    for(i = 0; i < (int)p->u.array.count; i++)
+        census_add_string(p->u.array.u.values[i], count, size);
+    return sizeof(JSObject) + (int64_t)p->u.array.count * sizeof(JSValue);
+}
+
+/* A constant pool's template object (a tagged template's strings array): its cooked strings,
+   those of its `raw` array, and the two arrays' bytes. */
+static void census_template(JSObject *p, JSCodeCensus *c, double *count, double *size)
+{
+    JSShape *sh = p->shape;
+    JSShapeProperty *prs = get_shape_prop(sh);
+    int64_t bytes = census_array_strings(p, count, size);
+    int i;
+    if (!bytes)
+        return;
+    for(i = 0; i < sh->prop_count; i++, prs++) {
+        JSValue v = p->prop[i].u.value;
+        if (prs->atom == JS_ATOM_raw && !(prs->flags & JS_PROP_TMASK) &&
+            JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
+            bytes += census_array_strings(JS_VALUE_GET_OBJ(v), count, size);
+    }
+    c->cpool_tmpl_count++;
+    c->cpool_tmpl_bytes += bytes;
+}
+
+const int64_t *JS_CodeBodyBytesPtr(JSRuntime *rt)
+{
+    return &rt->code_body_bytes;
+}
+
 void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c)
 {
     struct list_head *el;
@@ -33831,15 +33882,10 @@ void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c)
             c->cpool_slots += b->cpool_count;
             for(i = 0; i < b->cpool_count; i++) {
                 JSValue val = b->cpool[i];
-                if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING) {
-                    JSString *str = JS_VALUE_GET_STRING(val);
-                    if (!str->atom_type) {
-                        double rc = JS_REF_COUNT(str);
-                        str_count += 1 / rc;
-                        str_size += (sizeof(*str) + (str->len << str->is_wide_char) +
-                                     1 - str->is_wide_char) / rc;
-                    }
-                }
+                if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING)
+                    census_add_string(val, &str_count, &str_size);
+                else if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT)
+                    census_template(JS_VALUE_GET_OBJ(val), c, &str_count, &str_size);
             }
         }
         if (b->byte_code_buf) {

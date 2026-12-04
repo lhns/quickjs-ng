@@ -639,7 +639,9 @@ typedef struct JSCodeCensus {
     int64_t closure_var_count;  /* 8 B each on 32-bit */
     int64_t vardef_count;       /* of loaded bodies */
     int64_t cpool_slots;        /* JSValue each */
-    int64_t cpool_str_count, cpool_str_bytes; /* non-atom strings in constant pools */
+    /* non-atom strings in constant pools, including those of tagged templates' string arrays */
+    int64_t cpool_str_count, cpool_str_bytes;
+    int64_t cpool_tmpl_count, cpool_tmpl_bytes; /* template objects (both arrays) */
     int64_t code_bytes, pc2line_bytes, source_bytes; /* resident */
     int64_t body_bytes, body_peak; /* lazy bodies in RAM now, and their high-water mark */
     int64_t blob_count, blob_atom_entries, blob_table_bytes; /* lazy blobs' atom tables */
@@ -650,6 +652,9 @@ typedef struct JSCodeCensus {
     int64_t marks_failed;       /* out of memory: no code/other split */
 } JSCodeCensus;
 JS_EXTERN void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c);
+/* Where the resident lazy body bytes are counted (the next int64_t is their high-water mark),
+   for a tool that reads it at an instant of its own choosing (an allocator's peak). */
+JS_EXTERN const int64_t *JS_CodeBodyBytesPtr(JSRuntime *rt);
 #endif
 
 
