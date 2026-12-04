@@ -40172,13 +40172,16 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj);
    parent's constant pool (or the top level) holds it, and a body elsewhere in the blob. The
    header is what the stub keeps (ADR 0025), the body is the record (format 2):
      header: u16 flags, u32 body offset, u32 body length, u32 tree end (offsets from the u16),
-             u8 strict, atom name, leb defined arg count, leb closure var count, closure vars
+             u8 prefix, u8 strict, atom name, leb defined arg count, leb closure var count,
+             closure vars
      body:   leb arg count, leb var count, leb local count, leb stack size, leb var ref count,
              leb cpool count, leb bytecode length, u8 debug,
              [atom filename, leb line, leb column, leb pc2line length, leb source length],
              vardefs, cpool (each entry: leb length, entry), bytecode, [pc2line, source]
    Every length comes before its data, so a record is allocated as one block before it is
-   read, and each pool entry can be skipped on its own. Bodies are laid out depth first: a
+   read, and each pool entry can be skipped on its own. The prefix (at most 255) is what those
+   lengths add over format 1's body: the reader holds a body to its source's min_size without
+   it, so the same functions are read with their parent as before. Bodies are laid out depth first: a
    function's body, then the bodies of the functions in its constant pool, each followed by
    theirs. A body holds only its nested functions' headers, so a lazy load reads just the
    function's own body. The tree end is where the last nested body ends: a top-level reader
@@ -40188,6 +40191,7 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj);
 #define BC_SIZED_BODY_OFF 2
 #define BC_SIZED_BODY_LEN 6
 #define BC_SIZED_TREE_END 10
+#define BC_SIZED_PREFIX 14
 
 /* Puts the length of what was written since `start` before it (LEB128). The nested headers
    recorded since `first_pending` move with it. */
@@ -40219,27 +40223,35 @@ static int bc_put_len_before(BCWriterState *s, size_t start, int first_pending)
     return 0;
 }
 
-static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b)
+/* `prefix` gets the bytes this body has over format 1's (BC_FUNC_SIZED): the counts and
+   position that moved here from the header, and each pool entry's length instead of the
+   pool's u32 size. */
+static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b, uint32_t *prefix)
 {
     JSFunctionRecord *r = b->rec;
     int local_count = r->vardefs ? r->arg_count + r->var_count : 0;
     int source_len = s->allow_source && r->source ? r->source_len : 0;
-    size_t entry;
-    uint32_t flags;
+    size_t entry, start = s->dbuf.size, mid;
+    uint32_t flags, extra;
     int idx, i, first;
 
     bc_put_leb128(s, r->arg_count);
     bc_put_leb128(s, r->var_count);
+    extra = s->dbuf.size - start;
     bc_put_leb128(s, local_count);
+    mid = s->dbuf.size;
     bc_put_leb128(s, r->stack_size);
     bc_put_leb128(s, r->var_ref_count);
+    extra += s->dbuf.size - mid;
     bc_put_leb128(s, b->cpool_count);
     bc_put_leb128(s, r->byte_code_len);
     bc_put_u8(s, s->allow_debug);
     if (s->allow_debug) {
+        mid = s->dbuf.size;
         bc_put_atom(s, r->filename);
         bc_put_leb128(s, r->line_num);
         bc_put_leb128(s, r->col_num);
+        extra += s->dbuf.size - mid;
         bc_put_leb128(s, r->pc2line_len);
         bc_put_leb128(s, source_len);
     }
@@ -40262,11 +40274,15 @@ static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b)
         first = s->lazy_pending ? s->lazy_pending->count : 0;
         if (JS_WriteObjectRec(s, b->cpool[i]))
             return -1;
+        mid = s->dbuf.size;
         if (bc_put_len_before(s, entry, first))
             return -1;
+        extra += s->dbuf.size - mid;
     }
     if (s->dbuf.error)
         return -1;
+    /* format 1 had a u32 pool size */
+    *prefix = extra > 4 ? extra - 4 : 0;
     /* writing the pool may have loaded nested bodies and run a GC, never this one (pinned) */
     r = b->rec;
     if (JS_WriteFunctionBytecode(s, b))
@@ -40285,18 +40301,20 @@ static int JS_WriteFunctionTree(BCWriterState *s, size_t pos, JSFunctionBytecode
 {
     JSLazyPending pend = { NULL, 0, 0 }, *outer = s->lazy_pending;
     size_t body;
+    uint32_t prefix = 0;
     int i, done = 0, ret = -1;
 
     if (!b->rec && b->lazy_blob && js_lazy_load(s->ctx, b))
         goto fail;
     body = s->dbuf.size;
     s->lazy_pending = &pend;
-    i = JS_WriteFunctionBody(s, b);
+    i = JS_WriteFunctionBody(s, b, &prefix);
     s->lazy_pending = outer;
     if (i || s->dbuf.error)
         goto fail;
     put_u32(s->dbuf.buf + pos + BC_SIZED_BODY_OFF, body - pos);
     put_u32(s->dbuf.buf + pos + BC_SIZED_BODY_LEN, s->dbuf.size - body);
+    s->dbuf.buf[pos + BC_SIZED_PREFIX] = min_uint32(prefix, 255);
     if (!outer && !s->lazy_head_end)
         s->lazy_head_end = s->dbuf.size;
     while (done < pend.count) {
@@ -40330,6 +40348,7 @@ static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
     bc_put_u32(s, 0);
     bc_put_u32(s, 0);
     bc_put_u32(s, 0);
+    bc_put_u8(s, 0);
     bc_put_u8(s, b->is_strict_mode);
     bc_put_atom(s, b->func_name);
     bc_put_leb128(s, b->defined_arg_count);
@@ -41746,6 +41765,11 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
             goto fail;
     }
     if (!b->cpool && cpool_count) {
+        if (cpool_count > s->buf_end - s->ptr) {
+            /* each entry takes at least its length byte */
+            bc_read_error_end(s);
+            goto fail;
+        }
         cpool = js_mallocz(ctx, sizeof(*cpool) * cpool_count);
         if (!cpool)
             goto fail;
@@ -41778,7 +41802,15 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
         goto fail;
     for(pos = 0; pos < rc.byte_code_len; pos += len) {
         op = code[pos];
+        if (op >= OP_COUNT) {
+            JS_ThrowSyntaxError(ctx, "invalid opcode");
+            goto fail;
+        }
         len = short_opcode_info(op).size;
+        if (len > rc.byte_code_len - pos) {
+            JS_ThrowSyntaxError(ctx, "truncated bytecode");
+            goto fail;
+        }
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:
         case OP_FMT_atom_u8:
@@ -41893,7 +41925,7 @@ static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16)
     JSValue obj;
     const uint8_t *record_start = s->ptr - 2, *head_end;
     uint32_t body_off, body_len, tree_end, rec, flags;
-    uint8_t v8;
+    uint8_t v8, prefix;
     int i, idx, has_debug;
 
     memset(&bc, 0, sizeof(bc));
@@ -41902,7 +41934,7 @@ static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16)
     (void)has_debug;
     if (bc_get_u32(s, &body_off) || bc_get_u32(s, &body_len) || bc_get_u32(s, &tree_end))
         return JS_EXCEPTION;
-    if (bc_get_u8(s, &v8))
+    if (bc_get_u8(s, &prefix) || bc_get_u8(s, &v8))
         return JS_EXCEPTION;
     bc.is_strict_mode = (v8 > 0);
     if (bc_get_atom(s, &bc.func_name))
@@ -41952,7 +41984,7 @@ static JSValue JS_ReadFunctionSized(BCReaderState *s, uint16_t v16)
         s->lazy->ref_count++;
         b->lazy_off = rec + body_off;
         b->lazy_len = body_len;
-        if (body_len >= s->lazy->src.min_size) {
+        if (body_len - min_uint32(prefix, body_len) >= s->lazy->src.min_size) {
             ctx->rt->lazy_stats.stubs++;
             return obj;
         }
@@ -42767,17 +42799,19 @@ static int js_lazy_load(JSContext *caller_ctx, JSFunctionBytecode *b)
     return ret;
 }
 
-/* The source of a lazily read function: the last source_len bytes of its body. */
+/* The source of a lazily read function: the last source_len bytes of its body. The length is
+   taken first: the read allocates, and an eviction there may give back the record. */
 static JSValue js_lazy_source(JSContext *ctx, JSFunctionBytecode *b)
 {
     JSValue str;
-    uint32_t off = b->lazy_off + b->lazy_len - JS_BREC(b)->source_len;
-    uint8_t *buf = js_lazy_read(ctx, b->lazy_blob, off, JS_BREC(b)->source_len);
+    uint32_t len = JS_BREC(b)->source_len;
+    uint32_t off = b->lazy_off + b->lazy_len - len;
+    uint8_t *buf = js_lazy_read(ctx, b->lazy_blob, off, len);
     if (b->lazy_blob->src.done)
         b->lazy_blob->src.done(b->lazy_blob->src.opaque);
     if (!buf)
         return JS_EXCEPTION;
-    str = JS_NewStringLen(ctx, (const char *)buf, JS_BREC(b)->source_len);
+    str = JS_NewStringLen(ctx, (const char *)buf, len);
     js_free(ctx, buf);
     return str;
 }
