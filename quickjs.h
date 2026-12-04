@@ -655,6 +655,10 @@ JS_EXTERN void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c);
 /* Where the resident lazy body bytes are counted (the next int64_t is their high-water mark),
    for a tool that reads it at an instant of its own choosing (an allocator's peak). */
 JS_EXTERN const int64_t *JS_CodeBodyBytesPtr(JSRuntime *rt);
+/* What docs/js/code-to-store.md's designs would free (embedded-browser patch): `count` int64
+   values in the order of the space-separated names JS_CodeToStoreNames() returns. */
+JS_EXTERN void JS_ComputeCodeToStore(JSRuntime *rt, int64_t *out, int count);
+JS_EXTERN const char *JS_CodeToStoreNames(void);
 #endif
 
 

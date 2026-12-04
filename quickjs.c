@@ -452,6 +452,9 @@ struct JSRuntime {
 #ifdef QJS_CODE_CENSUS
     int64_t code_body_bytes; /* resident bodies of lazy functions (js_code_body_bytes) */
     int64_t code_body_peak;  /* high-water mark of code_body_bytes */
+    /* code-to-store census: per-load counters (JS_ComputeCodeToStore) */
+    int64_t cts_reloads, cts_reload_cpool_bytes, cts_load_atom_ops, cts_load_atoms_unique;
+    int64_t cts_load_atom_chars, cts_load_atom_ser_bytes;
 #endif
 #ifdef QJS_LAZY_FUNCTIONS
     JSLazyStats lazy_stats;
@@ -33981,6 +33984,383 @@ void JS_ComputeCodeCensus(JSRuntime *rt, JSCodeCensus *c)
     }
     js_free_rt(rt, marks);
 }
+
+#ifdef QJS_LAZY_FUNCTIONS
+/* Code to store census (embedded-browser patch, docs/js/code-to-store.md): what each design
+   there would free, measured on the live runtime. Its scratch memory comes from plain malloc,
+   outside the runtime's (and the measuring tool's) accounting. Values are int64 in the order
+   of JS_CodeToStoreNames(). */
+#define CTS_FIELDS(X) \
+    X(header_size) X(off_byte_code_buf) X(off_byte_code_len) X(off_func_name) \
+    X(off_vardefs) X(off_closure_var) X(off_arg_count) X(off_cpool_count) X(off_realm) \
+    X(off_cpool) X(off_filename) X(off_line_num) X(off_col_num) X(off_source_len) \
+    X(off_pc2line_len) X(off_pc2line_buf) X(off_source) X(off_lazy_blob) X(off_lazy_len) \
+    X(funcs) X(header_block_bytes) X(stubs) X(stubs_never_loaded) \
+    X(loaded_lazy) X(loaded_lazy_bytes) X(loaded_kind) X(loaded_kind_bytes) \
+    X(loaded_top) X(loaded_top_bytes) \
+    X(pools) X(pools_evicted) X(pool_slots_evicted) \
+    X(slots_fn) X(slots_str) X(slots_tmpl) X(slots_obj) X(slots_other) \
+    X(str_bytes) X(tmpl_bytes) X(tmpl_cooked_str_bytes) X(tmpl_raw_str_bytes) \
+    X(tmpl_evicted) X(tmpl_evicted_bytes) X(tmpl_free) X(tmpl_free_bytes) \
+    X(tmpl_pinned_strong) X(tmpl_pinned_weak) X(tmpl_shape_bytes) \
+    X(str_free) X(str_free_bytes) \
+    X(fn_free) X(fn_free_stubs) X(fn_free_header_bytes) X(fn_free_pool_bytes) \
+    X(fn_free_body_bytes) X(pool_arrays_free_bytes) \
+    X(atoms_str) X(atoms_sym_in_blob) X(atoms_in_blob) X(atoms_in_blob_bytes) \
+    X(atoms_blob_only) X(atoms_blob_only_bytes) X(atoms_blob_drop) X(atoms_blob_drop_bytes) \
+    X(atoms_drop_only) X(atoms_drop_only_bytes) X(blob_table_bytes) \
+    X(loads) X(load_bytes) X(reloads) X(reload_cpool_bytes) X(load_atom_ops) \
+    X(load_atoms_unique) X(load_atom_chars) X(load_atom_ser_bytes) X(failed)
+
+typedef struct JSCodeToStore {
+#define CTS_DECL(n) int64_t n;
+    CTS_FIELDS(CTS_DECL)
+#undef CTS_DECL
+} JSCodeToStore;
+
+const char *JS_CodeToStoreNames(void)
+{
+#define CTS_NAME(n) #n " "
+    return CTS_FIELDS(CTS_NAME);
+#undef CTS_NAME
+}
+
+static int cts_u32_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int cts_ptr_cmp(const void *a, const void *b)
+{
+    uintptr_t x = (uintptr_t)*(void *const *)a, y = (uintptr_t)*(void *const *)b;
+    return x < y ? -1 : x > y;
+}
+
+static bool cts_evicted(const JSFunctionBytecode *b)
+{
+    return b->lazy_blob && !b->byte_code_buf;
+}
+
+/* `raw` of a template object, or NULL */
+static JSObject *cts_raw(JSObject *p)
+{
+    JSShapeProperty *prs = get_shape_prop(p->shape);
+    int i;
+    for(i = 0; i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_raw && !(prs->flags & JS_PROP_TMASK) &&
+            JS_VALUE_GET_TAG(p->prop[i].u.value) == JS_TAG_OBJECT)
+            return JS_VALUE_GET_OBJ(p->prop[i].u.value);
+    }
+    return NULL;
+}
+
+static int64_t cts_shape_bytes(JSObject *p)
+{
+    JSShape *sh = p->shape;
+    if (JS_REF_COUNT(sh) != 1)
+        return 0;
+    return (int64_t)(sh->prop_hash_mask + 1) * sizeof(uint32_t) + sizeof(JSShape) +
+        (int64_t)sh->prop_size * sizeof(JSShapeProperty);
+}
+
+typedef struct CTSState {
+    JSRuntime *rt;
+    JSCodeToStore *c;
+    JSFunctionBytecode **fns;
+    int n;
+    int *parent;          /* index of the function whose pool holds it (rc 1 only), or -1 */
+    int8_t *state;        /* 0 unknown, 1 freed with its parent's pool, 2 kept */
+    uint32_t *drop_refs;  /* per atom: references from freed functions */
+} CTSState;
+
+static int cts_find(CTSState *st, const void *b)
+{
+    void *const *r = bsearch(&b, st->fns, st->n, sizeof(*st->fns), cts_ptr_cmp);
+    return r ? (int)(r - (void *const *)st->fns) : -1;
+}
+
+static bool cts_freed(CTSState *st, int i)
+{
+    int p;
+    if (st->state[i])
+        return st->state[i] == 1;
+    p = st->parent[i];
+    st->state[i] = 2;
+    if (p >= 0 && JS_REF_COUNT(st->fns[i]) == 1 &&
+        (cts_evicted(st->fns[p]) || cts_freed(st, p)))
+        st->state[i] = 1;
+    return st->state[i] == 1;
+}
+
+static void cts_drop_atom(CTSState *st, JSAtom a)
+{
+    if (st->drop_refs && !__JS_AtomIsTaggedInt(a) && a >= JS_ATOM_END &&
+        a < (uint32_t)st->rt->atom_size)
+        st->drop_refs[a]++;
+}
+
+/* A template object in a pool that goes (`p` is the cooked array) */
+static bool cts_template(CTSState *st, JSObject *p, bool goes)
+{
+    JSCodeToStore *c = st->c;
+    JSObject *raw = cts_raw(p);
+    double cnt = 0, cooked = 0, rawb = 0;
+    int64_t bytes = census_object_strings(p, &cnt, &cooked, false);
+    bool free;
+    if (raw)
+        bytes += census_object_strings(raw, &cnt, &rawb, false);
+    bytes += (int64_t)round(cooked + rawb);
+    c->slots_tmpl++;
+    c->tmpl_bytes += bytes;
+    c->tmpl_cooked_str_bytes += (int64_t)round(cooked);
+    c->tmpl_raw_str_bytes += (int64_t)round(rawb);
+    c->tmpl_shape_bytes += cts_shape_bytes(p) + (raw ? cts_shape_bytes(raw) : 0);
+    if (!goes)
+        return false;
+    c->tmpl_evicted++;
+    c->tmpl_evicted_bytes += bytes;
+    free = JS_REF_COUNT(p) == 1 && !p->first_weak_ref &&
+        (!raw || (JS_REF_COUNT(raw) == 1 && !raw->first_weak_ref));
+    if (free) {
+        c->tmpl_free++;
+        c->tmpl_free_bytes += bytes;
+    } else if (JS_REF_COUNT(p) > 1 || (raw && JS_REF_COUNT(raw) > 1)) {
+        c->tmpl_pinned_strong++;
+    } else {
+        c->tmpl_pinned_weak++;
+    }
+    return free;
+}
+
+void JS_ComputeCodeToStore(JSRuntime *rt, int64_t *out, int count)
+{
+    JSCodeToStore cc, *c = &cc;
+    CTSState st;
+    struct list_head *el;
+    uint16_t *blob_refs = NULL;
+    JSLazyBlob **blobs = NULL;
+    int nblobs = 0, i, j, k;
+
+    memset(c, 0, sizeof(*c));
+    memset(&st, 0, sizeof(st));
+    st.rt = rt;
+    st.c = c;
+#define CTS_OFF(f) c->off_##f = offsetof(JSFunctionBytecode, f);
+    c->header_size = sizeof(JSFunctionBytecode);
+    CTS_OFF(byte_code_buf) CTS_OFF(byte_code_len) CTS_OFF(func_name) CTS_OFF(vardefs)
+    CTS_OFF(closure_var) CTS_OFF(arg_count) CTS_OFF(cpool_count) CTS_OFF(realm) CTS_OFF(cpool)
+    CTS_OFF(filename) CTS_OFF(line_num) CTS_OFF(col_num) CTS_OFF(source_len)
+    CTS_OFF(pc2line_len) CTS_OFF(pc2line_buf) CTS_OFF(source) CTS_OFF(lazy_blob)
+    CTS_OFF(lazy_len)
+#undef CTS_OFF
+    c->loads = rt->lazy_stats.loads;
+    c->load_bytes = rt->lazy_stats.bytes_read;
+    c->reloads = rt->cts_reloads;
+    c->reload_cpool_bytes = rt->cts_reload_cpool_bytes;
+    c->load_atom_ops = rt->cts_load_atom_ops;
+    c->load_atoms_unique = rt->cts_load_atoms_unique;
+    c->load_atom_chars = rt->cts_load_atom_chars;
+    c->load_atom_ser_bytes = rt->cts_load_atom_ser_bytes;
+
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
+            st.n++;
+    }
+    st.fns = malloc(sizeof(*st.fns) * (st.n + 1));
+    st.parent = malloc(sizeof(int) * (st.n + 1));
+    st.state = calloc(st.n + 1, 1);
+    st.drop_refs = calloc(rt->atom_size + 1, sizeof(uint32_t));
+    blob_refs = calloc(rt->atom_size + 1, sizeof(uint16_t));
+    blobs = malloc(sizeof(*blobs) * (st.n + 1));
+    if (!st.fns || !st.parent || !st.state || !st.drop_refs || !blob_refs || !blobs) {
+        c->failed = 1;
+        goto done;
+    }
+    i = 0;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
+            st.fns[i++] = (JSFunctionBytecode *)gp;
+    }
+    qsort(st.fns, st.n, sizeof(*st.fns), cts_ptr_cmp);
+    for(i = 0; i < st.n; i++)
+        st.parent[i] = -1;
+    /* the pool that holds each function */
+    for(i = 0; i < st.n; i++) {
+        JSFunctionBytecode *b = st.fns[i];
+        if (!b->cpool)
+            continue;
+        for(j = 0; j < b->cpool_count; j++) {
+            if (JS_VALUE_GET_TAG(b->cpool[j]) == JS_TAG_FUNCTION_BYTECODE) {
+                k = cts_find(&st, JS_VALUE_GET_PTR(b->cpool[j]));
+                if (k >= 0)
+                    st.parent[k] = i;
+            }
+        }
+    }
+    for(i = 0; i < st.n; i++) {
+        JSFunctionBytecode *b = st.fns[i];
+        int64_t body = js_code_body_bytes(b);
+        bool freed = cts_freed(&st, i);
+        bool goes = freed || cts_evicted(b);
+        bool all = true;
+        c->funcs++;
+        c->header_block_bytes += sizeof(*b) + (int64_t)b->closure_var_count * sizeof(JSClosureVar);
+        if (cts_evicted(b)) {
+            c->stubs++;
+            if (!b->cpool)
+                c->stubs_never_loaded++;
+        } else if (b->byte_code_buf) {
+            if (!b->lazy_blob) {
+                c->loaded_top++;
+                c->loaded_top_bytes += b->byte_code_len + b->pc2line_len +
+                    (int64_t)(b->arg_count + b->var_count) * sizeof(JSVarDef);
+            } else if (b->func_kind != JS_FUNC_NORMAL) {
+                c->loaded_kind++;
+                c->loaded_kind_bytes += body;
+            } else {
+                c->loaded_lazy++;
+                c->loaded_lazy_bytes += body;
+            }
+        }
+        if (freed) {
+            c->fn_free++;
+            if (cts_evicted(b))
+                c->fn_free_stubs++;
+            c->fn_free_header_bytes += sizeof(*b) + (int64_t)b->closure_var_count * sizeof(JSClosureVar);
+            c->fn_free_pool_bytes += b->cpool ? (int64_t)b->cpool_count * sizeof(JSValue) : 0;
+            c->fn_free_body_bytes += body;
+            cts_drop_atom(&st, b->func_name);
+            cts_drop_atom(&st, b->filename);
+            for(j = 0; j < b->closure_var_count; j++)
+                cts_drop_atom(&st, b->closure_var[j].var_name);
+            if (b->vardefs) {
+                for(j = 0; j < b->arg_count + b->var_count; j++)
+                    cts_drop_atom(&st, b->vardefs[j].var_name);
+            }
+            if (b->byte_code_buf) {
+                int pos = 0, len;
+                while (pos < b->byte_code_len) {
+                    const JSOpCode *oi = &short_opcode_info(b->byte_code_buf[pos]);
+                    len = oi->size;
+                    switch(oi->fmt) {
+                    case OP_FMT_atom: case OP_FMT_atom_u8: case OP_FMT_atom_u16:
+                    case OP_FMT_atom_label_u8: case OP_FMT_atom_label_u16:
+                        if (pos + 5 <= b->byte_code_len)
+                            cts_drop_atom(&st, get_u32(b->byte_code_buf + pos + 1));
+                        break;
+                    default:
+                        break;
+                    }
+                    pos += len;
+                }
+            }
+        }
+        if (b->cpool) {
+            c->pools++;
+            if (cts_evicted(b)) {
+                c->pools_evicted++;
+                c->pool_slots_evicted += b->cpool_count;
+            }
+            for(j = 0; j < b->cpool_count; j++) {
+                JSValue v = b->cpool[j];
+                switch(JS_VALUE_GET_TAG(v)) {
+                case JS_TAG_FUNCTION_BYTECODE:
+                    c->slots_fn++;
+                    k = cts_find(&st, JS_VALUE_GET_PTR(v));
+                    if (!(k >= 0 && cts_freed(&st, k)))
+                        all = false;
+                    break;
+                case JS_TAG_STRING: {
+                    JSString *s = JS_VALUE_GET_STRING(v);
+                    int64_t sb = sizeof(*s) + (s->len << s->is_wide_char) + 1 - s->is_wide_char;
+                    c->slots_str++;
+                    c->str_bytes += sb;
+                    if (goes && JS_REF_COUNT(s) == 1 && !s->atom_type) {
+                        c->str_free++;
+                        c->str_free_bytes += sb;
+                    } else {
+                        all = false;
+                    }
+                    break;
+                }
+                case JS_TAG_OBJECT: {
+                    JSObject *p = JS_VALUE_GET_OBJ(v);
+                    if (p->class_id == JS_CLASS_ARRAY) {
+                        if (!cts_template(&st, p, goes))
+                            all = false;
+                    } else {
+                        c->slots_obj++;
+                        all = false;
+                    }
+                    break;
+                }
+                default:
+                    if (JS_VALUE_HAS_REF_COUNT(v))
+                        all = false;
+                    c->slots_other++;
+                    break;
+                }
+            }
+            if (!freed && cts_evicted(b) && all)
+                c->pool_arrays_free_bytes += (int64_t)b->cpool_count * sizeof(JSValue);
+        }
+        if (b->lazy_blob) {
+            for(k = 0; k < nblobs && blobs[k] != b->lazy_blob; k++)
+                ;
+            if (k == nblobs) {
+                JSLazyBlob *blob = b->lazy_blob;
+                blobs[nblobs++] = blob;
+                c->blob_table_bytes += (int64_t)blob->atom_count * sizeof(JSAtom);
+                for(k = 0; k < (int)blob->atom_count; k++) {
+                    JSAtom a = blob->atoms[k];
+                    if (__JS_AtomIsTaggedInt(a) || a < JS_ATOM_END || a >= (uint32_t)rt->atom_size)
+                        continue;
+                    if (rt->atom_array[a]->atom_type != JS_ATOM_TYPE_STRING)
+                        c->atoms_sym_in_blob++;
+                    else if (blob_refs[a] < UINT16_MAX)
+                        blob_refs[a]++;
+                }
+            }
+        }
+    }
+    for(i = JS_ATOM_END; i < rt->atom_size; i++) {
+        JSAtomStruct *p = rt->atom_array[i];
+        int64_t bytes, rc, br, dr;
+        if (atom_is_free(p) || p->atom_type != JS_ATOM_TYPE_STRING)
+            continue;
+        c->atoms_str++;
+        bytes = sizeof(*p) + (p->len << p->is_wide_char) + 1 - p->is_wide_char;
+        rc = JS_REF_COUNT(p);
+        br = blob_refs[i];
+        dr = st.drop_refs[i];
+        if (br) {
+            c->atoms_in_blob++;
+            c->atoms_in_blob_bytes += bytes;
+        }
+        if (br && rc == br) {
+            c->atoms_blob_only++;
+            c->atoms_blob_only_bytes += bytes;
+        } else if (br && dr && rc == br + dr) {
+            c->atoms_blob_drop++;
+            c->atoms_blob_drop_bytes += bytes;
+        } else if (!br && dr && rc == dr) {
+            c->atoms_drop_only++;
+            c->atoms_drop_only_bytes += bytes;
+        }
+    }
+ done:
+    free(st.fns);
+    free(st.parent);
+    free(st.state);
+    free(st.drop_refs);
+    free(blob_refs);
+    free(blobs);
+    memcpy(out, c, sizeof(int64_t) * min_int(count, (int)(sizeof(*c) / sizeof(int64_t))));
+}
+#endif /* QJS_LAZY_FUNCTIONS */
 #endif /* QJS_CODE_CENSUS */
 
 #ifndef QJS_DISABLE_PARSER
@@ -40747,6 +41127,11 @@ typedef struct BCReaderState {
     /* the end of the bytes in RAM from buf_start on (buf_end may stop at a body's end) */
     const uint8_t *data_end;
 #endif
+#if defined(QJS_CODE_CENSUS) && defined(QJS_LAZY_FUNCTIONS)
+    bool cts_on;       /* a lazy load: collect the blob atom indices it uses */
+    uint32_t *cts_ids; /* plain malloc: outside the runtime's accounting */
+    int cts_n, cts_cap;
+#endif
     /* object references */
     JSObject **objects;
     int objects_count;
@@ -40920,6 +41305,21 @@ static int bc_idx_to_atom(BCReaderState *s, JSAtom *patom, uint32_t idx)
             return s->error_state = -1;
         }
         atom = JS_DupAtom(s->ctx, s->idx_to_atom[idx]);
+#if defined(QJS_CODE_CENSUS) && defined(QJS_LAZY_FUNCTIONS)
+        if (s->cts_on) {
+            s->ctx->rt->cts_load_atom_ops++;
+            if (s->cts_n == s->cts_cap) {
+                int ncap = s->cts_cap ? s->cts_cap * 2 : 256;
+                uint32_t *n = realloc(s->cts_ids, ncap * sizeof(*n));
+                if (n) {
+                    s->cts_ids = n;
+                    s->cts_cap = ncap;
+                }
+            }
+            if (s->cts_n < s->cts_cap)
+                s->cts_ids[s->cts_n++] = idx;
+        }
+#endif
     }
     *patom = atom;
     return 0;
@@ -41433,6 +41833,12 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
     if (bc_get_u32(s, &cpool_size))
         goto fail;
     if (b->cpool || n->cpool_count == 0) {
+#if defined(QJS_CODE_CENSUS) && defined(QJS_LAZY_FUNCTIONS)
+        if (b->cpool) {
+            ctx->rt->cts_reloads++;
+            ctx->rt->cts_reload_cpool_bytes += cpool_size;
+        }
+#endif
         if (s->buf_end - s->ptr < cpool_size) {
             bc_read_error_end(s);
             goto fail;
@@ -42461,9 +42867,35 @@ static int js_lazy_load(JSContext *caller_ctx, JSFunctionBytecode *b)
     s->idx_to_atom_count = blob->atom_count;
     s->lazy = blob;
     s->func_depth = 1;
+#ifdef QJS_CODE_CENSUS
+    s->cts_on = true;
+#endif
     ret = JS_ReadFunctionBodyAt(s, b, b->lazy_off, b->lazy_len);
     if (!ret)
         ctx->rt->lazy_stats.loads++;
+#ifdef QJS_CODE_CENSUS
+    /* the distinct atoms of the record, and what their strings would add to it */
+    if (s->cts_ids) {
+        int i, k = 0;
+        qsort(s->cts_ids, s->cts_n, sizeof(uint32_t), cts_u32_cmp);
+        for(i = 0; i < s->cts_n; i++) {
+            JSAtomStruct *p;
+            int64_t bytes, len;
+            if (i > 0 && s->cts_ids[i] == s->cts_ids[i - 1])
+                continue;
+            k++;
+            p = ctx->rt->atom_array[blob->atoms[s->cts_ids[i]]];
+            bytes = (int64_t)p->len << p->is_wide_char;
+            ctx->rt->cts_load_atom_chars += bytes;
+            /* JS_WriteString: a leb128 of len << 1 | wide, then the characters */
+            for(len = ((int64_t)p->len << 1) | p->is_wide_char; len >= 0x80; len >>= 7)
+                bytes++;
+            ctx->rt->cts_load_atom_ser_bytes += bytes + 2;
+        }
+        ctx->rt->cts_load_atoms_unique += k;
+        free(s->cts_ids);
+    }
+#endif
     js_free(ctx, s->objects);
     if (blob->src.done)
         blob->src.done(blob->src.opaque);
