@@ -352,7 +352,7 @@ typedef struct JSArenaState {
 #endif
 
 typedef struct JSArena {
-    struct list_head free_link;   /* in free_arena_list[idx] while not full */
+    struct list_head free_link;   /* in a bucket of its class while neither full nor current */
     void *free_list;              /* freed blocks, linked through their first word */
     uint16_t block_size;
     uint16_t n_blocks;
@@ -363,6 +363,22 @@ typedef struct JSArena {
 
 #define JS_ARENA_HEADER_SIZE \
     ((sizeof(JSArena) + JS_ARENA_ALIGN - 1) & ~(size_t)(JS_ARENA_ALIGN - 1))
+
+/* Block placement: a class allocates from one current page until it is
+   full, then takes a page from its fullest bucket, so sparse pages only
+   lose blocks, empty and go back to the embedder (whose chunks can then
+   go too). A page neither full nor current sits in bucket k while it has
+   2^k to 2^(k+1)-1 free blocks. It changes bucket only when a free makes
+   its free count a power of two, so the hot paths keep no thresholds.
+   Free counts stay below 2^JS_ARENA_BUCKETS: a page holds fewer than
+   2^JS_ARENA_PAGE_BITS / JS_ARENA_ALIGN blocks. */
+#define JS_ARENA_BUCKETS (JS_ARENA_PAGE_BITS - \
+    (JS_ARENA_ALIGN >= 16 ? 4 : JS_ARENA_ALIGN == 8 ? 3 : 2))
+
+typedef struct JSArenaClass {
+    JSArena *cur;                 /* the page this class allocates from, or NULL */
+    struct list_head bucket[JS_ARENA_BUCKETS];
+} JSArenaClass;
 
 /* page map: a radix tree over page numbers whose leaves hold a bit per page
    (2^10 pages, 4 MB, per leaf). 32-bit: one directory level of 2^10;
@@ -387,7 +403,7 @@ typedef struct JSPageLeaf {
 } JSPageLeaf;
 
 typedef struct JSArenaState {
-    struct list_head free_arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
+    JSArenaClass cls[JS_ARENA_BLOCK_SIZE_COUNT];
 #if JS_PAGEMAP_DEPTH == 1
     JSPageLeaf *pagemap[1 << JS_PAGEMAP_DIR_BITS]; /* leaves by region */
 #else
@@ -2404,12 +2420,21 @@ void JS_SetArenaPageDefaults(const JSArenaPageFunctions *pf, void *opaque)
     js_arena_page_defaults_opaque = opaque;
 }
 
+static void arena_classes_init(JSArenaState *s)
+{
+    int i, k;
+    for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
+        s->cls[i].cur = NULL;
+        for (k = 0; k < JS_ARENA_BUCKETS; k++)
+            init_list_head(&s->cls[i].bucket[k]);
+    }
+}
+
 static void js_arena_init(JSRuntime *rt)
 {
     JSArenaState *s = &rt->arena_state;
     int i;
-    for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
-        init_list_head(&s->free_arena_list[i]);
+    arena_classes_init(s);
 #if JS_PAGEMAP_DEPTH > 1
     for (i = 0; i < JS_PAGEMAP_CACHE; i++)
         s->cache_region[i] = UINTPTR_MAX; /* no region: addresses are 48-bit */
@@ -2481,8 +2506,73 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
     ar->free_list = NULL;
     JS_ARENA_POISON((uint8_t *)ar + JS_ARENA_HEADER_SIZE,
                     JS_ARENA_PAGE_SIZE_ - JS_ARENA_HEADER_SIZE);
-    list_add(&ar->free_link, &s->free_arena_list[block_size_idx]);
     return ar;
+}
+
+/* the bucket of a page with 'n_free' free blocks, 0 < n_free < 2^JS_ARENA_BUCKETS */
+static inline int arena_bucket(unsigned int n_free)
+{
+    return 31 - clz32(n_free);
+}
+
+/* The class's current page is full or gone: take a page from its fullest
+   bucket, else a new one. */
+static no_inline JSArena *arena_next(JSRuntime *rt, int block_size_idx)
+{
+    JSArenaClass *c = &rt->arena_state.cls[block_size_idx];
+    JSArena *ar;
+    int k;
+
+    for (k = 0; k < JS_ARENA_BUCKETS; k++) {
+        if (!list_empty(&c->bucket[k])) {
+            ar = list_entry(c->bucket[k].next, JSArena, free_link);
+            list_del(&ar->free_link);
+            return c->cur = ar;
+        }
+    }
+    return c->cur = arena_new(rt, block_size_idx);
+}
+
+/* A free left 'ar' empty, or made its free count a power of two (it was
+   full, or its bucket changes): release it, or file it in its bucket. The
+   current page is filed too, and new blocks go elsewhere, once another page
+   is in a fuller bucket: a collection that empties most of the current page
+   then does not keep it filling. */
+static no_inline void arena_refile(JSRuntime *rt, JSArena *ar)
+{
+    JSArenaClass *c = &rt->arena_state.cls[ar->block_size_idx];
+    JSArena *cur = c->cur;
+    int k, j;
+
+    if (ar->n_used_blocks == 0) {
+        if (ar == cur)
+            c->cur = NULL;
+        else
+            list_del(&ar->free_link);
+        arena_page_release(rt, ar);
+        return;
+    }
+    k = arena_bucket(ar->n_blocks - ar->n_used_blocks);
+    if (ar == cur) {
+        for (j = 0; j < k; j++) {
+            if (!list_empty(&c->bucket[j]))
+                break;
+        }
+        if (j == k)
+            return;
+        c->cur = NULL;
+    } else {
+        if (ar->n_used_blocks != ar->n_blocks - 1)
+            list_del(&ar->free_link); /* from bucket k - 1; else it was full */
+        if (cur) {
+            j = arena_bucket(cur->n_blocks - cur->n_used_blocks);
+            if (j > k) {
+                list_add(&cur->free_link, &c->bucket[j]);
+                c->cur = NULL;
+            }
+        }
+    }
+    list_add(&ar->free_link, &c->bucket[k]);
 }
 
 static void *js_arena_malloc_c(JSRuntime *rt, size_t size, size_t *charge)
@@ -2492,16 +2582,12 @@ static void *js_arena_malloc_c(JSRuntime *rt, size_t size, size_t *charge)
         size = 1;
     if (size <= JS_ARENA_MAX_SMALL_SIZE) {
         int block_size_idx = arena_get_size_index(size);
-        struct list_head *el, *head;
         JSArena *ar;
         uint8_t *b;
 
-        head = &rt->arena_state.free_arena_list[block_size_idx];
-        el = head->next;
-        if (likely(el != head)) {
-            ar = list_entry(el, JSArena, free_link);
-        } else {
-            ar = arena_new(rt, block_size_idx);
+        ar = rt->arena_state.cls[block_size_idx].cur;
+        if (unlikely(!ar)) {
+            ar = arena_next(rt, block_size_idx);
             if (!ar)
                 goto large;
         }
@@ -2515,7 +2601,7 @@ static void *js_arena_malloc_c(JSRuntime *rt, size_t size, size_t *charge)
             JS_ARENA_UNPOISON(b, ar->block_size);
         }
         if (unlikely(++ar->n_used_blocks == ar->n_blocks))
-            list_del(&ar->free_link);
+            rt->arena_state.cls[block_size_idx].cur = NULL; /* full: in no list */
         *charge = ar->block_size;
         return b;
     }
@@ -2534,16 +2620,13 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
 
 static void arena_free_block(JSRuntime *rt, JSArena *ar, void *ptr)
 {
+    unsigned int n_free;
     *(void **)ptr = ar->free_list;
     ar->free_list = ptr;
     JS_ARENA_POISON(ptr, ar->block_size);
-    if (unlikely(ar->n_used_blocks == ar->n_blocks))
-        list_add(&ar->free_link,
-                 &rt->arena_state.free_arena_list[ar->block_size_idx]);
-    if (unlikely(--ar->n_used_blocks == 0)) {
-        list_del(&ar->free_link);
-        arena_page_release(rt, ar);
-    }
+    n_free = ar->n_blocks - --ar->n_used_blocks;
+    if (unlikely((n_free & (n_free - 1)) == 0 || ar->n_used_blocks == 0))
+        arena_refile(rt, ar);
 }
 
 static inline JSArena *arena_find(JSRuntime *rt, const void *ptr)
@@ -2685,8 +2768,7 @@ static void js_arena_free_all(JSRuntime *rt)
         s->cache_region[i] = UINTPTR_MAX;
 #endif
     s->n_pages = 0;
-    for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
-        init_list_head(&s->free_arena_list[i]);
+    arena_classes_init(s);
 }
 
 /* default page functions, for JS_NewRuntime() */
