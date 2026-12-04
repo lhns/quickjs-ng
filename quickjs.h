@@ -1361,8 +1361,9 @@ typedef struct JSLazySource {
 JS_EXTERN JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                                     int flags, const JSLazySource *src);
 /* Drop the bodies of lazily read functions that were not called since the last pass (all of
-   them with JS_EVICT_ALL), except those of running functions, generators and async
-   functions. Returns how many were dropped. Must not be called during a GC. */
+   them with JS_EVICT_ALL), except pinned ones: a function is pinned while any frame of it is
+   running or suspended (generators, async functions, async generators) and while it is being
+   written. Returns how many were dropped. Must not be called during a GC. */
 #define JS_EVICT_ALL (1 << 0)
 JS_EXTERN int JS_EvictFunctionBodies(JSRuntime *rt, int flags);
 typedef struct JSLazyStats {
