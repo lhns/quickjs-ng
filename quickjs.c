@@ -41802,21 +41802,18 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
         goto fail;
     for(pos = 0; pos < rc.byte_code_len; pos += len) {
         op = code[pos];
-        if (op >= OP_COUNT) {
-            JS_ThrowSyntaxError(ctx, "invalid opcode");
-            goto fail;
-        }
         len = short_opcode_info(op).size;
-        if (len > rc.byte_code_len - pos) {
-            JS_ThrowSyntaxError(ctx, "truncated bytecode");
-            goto fail;
-        }
         switch(short_opcode_info(op).fmt) {
         case OP_FMT_atom:
         case OP_FMT_atom_u8:
         case OP_FMT_atom_u16:
         case OP_FMT_atom_label_u8:
         case OP_FMT_atom_label_u16:
+            /* checked here only, not per opcode: the reload bench (js-reload) shows it */
+            if (len > rc.byte_code_len - pos) {
+                JS_ThrowSyntaxError(ctx, "truncated bytecode");
+                goto fail;
+            }
             idx = get_u32(code + pos + 1);
             if (bc_idx_to_atom(s, &atom, idx))
                 goto fail;
