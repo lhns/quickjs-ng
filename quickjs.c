@@ -34025,6 +34025,8 @@ const char *JS_CodeToStoreNames(void)
 #undef CTS_NAME
 }
 
+static int64_t js_code_body_bytes(const JSFunctionBytecode *b);
+
 static int cts_u32_cmp(const void *a, const void *b)
 {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
@@ -34168,12 +34170,12 @@ void JS_ComputeCodeToStore(JSRuntime *rt, int64_t *out, int count)
         if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
             st.n++;
     }
-    st.fns = malloc(sizeof(*st.fns) * (st.n + 1));
-    st.parent = malloc(sizeof(int) * (st.n + 1));
-    st.state = calloc(st.n + 1, 1);
-    st.drop_refs = calloc(rt->atom_size + 1, sizeof(uint32_t));
-    blob_refs = calloc(rt->atom_size + 1, sizeof(uint16_t));
-    blobs = malloc(sizeof(*blobs) * (st.n + 1));
+    st.fns = (malloc)(sizeof(*st.fns) * (st.n + 1));
+    st.parent = (malloc)(sizeof(int) * (st.n + 1));
+    st.state = (calloc)(st.n + 1, 1);
+    st.drop_refs = (calloc)(rt->atom_size + 1, sizeof(uint32_t));
+    blob_refs = (calloc)(rt->atom_size + 1, sizeof(uint16_t));
+    blobs = (malloc)(sizeof(*blobs) * (st.n + 1));
     if (!st.fns || !st.parent || !st.state || !st.drop_refs || !blob_refs || !blobs) {
         c->failed = 1;
         goto done;
@@ -34352,12 +34354,12 @@ void JS_ComputeCodeToStore(JSRuntime *rt, int64_t *out, int count)
         }
     }
  done:
-    free(st.fns);
-    free(st.parent);
-    free(st.state);
-    free(st.drop_refs);
-    free(blob_refs);
-    free(blobs);
+    (free)(st.fns);
+    (free)(st.parent);
+    (free)(st.state);
+    (free)(st.drop_refs);
+    (free)(blob_refs);
+    (free)(blobs);
     memcpy(out, c, sizeof(int64_t) * min_int(count, (int)(sizeof(*c) / sizeof(int64_t))));
 }
 #endif /* QJS_LAZY_FUNCTIONS */
@@ -41310,7 +41312,7 @@ static int bc_idx_to_atom(BCReaderState *s, JSAtom *patom, uint32_t idx)
             s->ctx->rt->cts_load_atom_ops++;
             if (s->cts_n == s->cts_cap) {
                 int ncap = s->cts_cap ? s->cts_cap * 2 : 256;
-                uint32_t *n = realloc(s->cts_ids, ncap * sizeof(*n));
+                uint32_t *n = (realloc)(s->cts_ids, ncap * sizeof(*n));
                 if (n) {
                     s->cts_ids = n;
                     s->cts_cap = ncap;
@@ -42893,7 +42895,7 @@ static int js_lazy_load(JSContext *caller_ctx, JSFunctionBytecode *b)
             ctx->rt->cts_load_atom_ser_bytes += bytes + 2;
         }
         ctx->rt->cts_load_atoms_unique += k;
-        free(s->cts_ids);
+        (free)(s->cts_ids);
     }
 #endif
     js_free(ctx, s->objects);
