@@ -25479,6 +25479,50 @@ static int seal_template_obj(JSContext *ctx, JSValue obj)
     return 0;
 }
 
+/* A template object's cooked and raw strings are equal except where the source has an escape
+   sequence. Strings have no identity, so an element of `raw` that equals its cooked string takes
+   a reference to it and its own copy is freed. Works on the property slots, so it also serves
+   the frozen arrays of the bytecode reader. */
+static void template_share_raw(JSContext *ctx, JSObject *cooked)
+{
+    JSProperty *pr_raw, *pc, *pr;
+    JSShapeProperty *prs;
+    JSObject *raw;
+    uint32_t i, len;
+
+    prs = find_own_property(&pr_raw, cooked, JS_ATOM_raw);
+    if (!prs || (prs->flags & JS_PROP_TMASK) ||
+        JS_VALUE_GET_TAG(pr_raw->u.value) != JS_TAG_OBJECT)
+        return;
+    raw = JS_VALUE_GET_OBJ(pr_raw->u.value);
+    if (raw->class_id != JS_CLASS_ARRAY || raw->fast_array || cooked->fast_array)
+        return;
+    prs = find_own_property(&pc, cooked, JS_ATOM_length);
+    if (!prs || JS_VALUE_GET_TAG(pc->u.value) != JS_TAG_INT)
+        return;
+    len = JS_VALUE_GET_INT(pc->u.value);
+    for(i = 0; i < len; i++) {
+        JSAtom atom = JS_NewAtomUInt32(ctx, i);
+        JSValue vc, vr;
+        if (atom == JS_ATOM_NULL)
+            return;
+        prs = find_own_property(&pc, cooked, atom);
+        if (prs && !(prs->flags & JS_PROP_TMASK) &&
+            (prs = find_own_property(&pr, raw, atom)) && !(prs->flags & JS_PROP_TMASK)) {
+            vc = pc->u.value;
+            vr = pr->u.value;
+            if (JS_VALUE_GET_TAG(vc) == JS_TAG_STRING &&
+                JS_VALUE_GET_TAG(vr) == JS_TAG_STRING &&
+                JS_VALUE_GET_PTR(vc) != JS_VALUE_GET_PTR(vr) &&
+                js_string_eq(JS_VALUE_GET_STRING(vc), JS_VALUE_GET_STRING(vr))) {
+                pr->u.value = js_dup(vc);
+                JS_FreeValue(ctx, vr);
+            }
+        }
+        JS_FreeAtom(ctx, atom);
+    }
+}
+
 static __exception int js_parse_template(JSParseState *s, int call, int *argc)
 {
     JSContext *ctx = s->ctx;
@@ -25579,6 +25623,7 @@ static __exception int js_parse_template(JSParseState *s, int call, int *argc)
 
  done:
     if (call) {
+        template_share_raw(ctx, JS_VALUE_GET_OBJ(template_object));
         /* Seal the objects */
         seal_template_obj(ctx, raw_array);
         seal_template_obj(ctx, template_object);
@@ -41921,6 +41966,7 @@ static JSValue JS_ReadArray(BCReaderState *s, int tag)
             if (ret < 0)
                 goto fail;
         }
+        template_share_raw(ctx, JS_VALUE_GET_OBJ(obj));
 #ifdef QJS_LAZY_FUNCTIONS
         {
             JSObject *p = JS_VALUE_GET_OBJ(obj);
