@@ -1020,8 +1020,8 @@ typedef struct JSFunctionBytecode {
     /* read from a sized record: code, vardefs and cpool are separate blocks */
     uint8_t is_sized : 1;
     uint8_t called : 1; /* called since the last eviction pass */
-    uint8_t on_stack : 1; /* only during an eviction pass */
-    uint8_t writing : 1; /* being written: its body must stay (a GC may evict) */
+    /* live uses of the body: js_function_pin(); sits in the padding before the pointers */
+    uint16_t pins;
 #endif
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
@@ -1051,6 +1051,31 @@ typedef struct JSFunctionBytecode {
     uint32_t lazy_len;
 #endif
 } JSFunctionBytecode;
+
+#ifdef QJS_LAZY_FUNCTIONS
+/* Pins: the one rule for when a body may be dropped. Every live use of a function's body holds
+   a pin: each frame of the function, running (JS_CallInternal) or suspended (a generator, async
+   function or async generator, from async_func_init to async_func_free), and the writer while it
+   writes the function. JS_EvictFunctionBodies() drops exactly the bodies with no pin, so code a
+   frame can still run or resume into is never freed. The count saturates: a function pinned
+   65 535 times at once stays pinned for good (a body kept, never one freed early). Whatever
+   later makes the body own more (cold header fields, pool, nested headers) is dropped and
+   rebuilt under the same rule. */
+#define JS_FUNCTION_PINS_MAX UINT16_MAX
+
+static inline void js_function_pin(JSFunctionBytecode *b)
+{
+    if (b->pins != JS_FUNCTION_PINS_MAX)
+        b->pins++;
+}
+
+static inline void js_function_unpin(JSFunctionBytecode *b)
+{
+    assert(b->pins != 0);
+    if (b->pins != JS_FUNCTION_PINS_MAX)
+        b->pins--;
+}
+#endif
 
 typedef struct JSBoundFunction {
     JSValue func_obj;
@@ -1123,6 +1148,12 @@ typedef struct JSAsyncFunctionState {
     JSValue this_val; /* 'this' generator argument */
     int argc; /* number of function arguments */
     bool throw_flag; /* used to throw an exception in JS_CallInternal() */
+#ifdef QJS_LAZY_FUNCTIONS
+    /* the frame's function, pinned and referenced from async_func_init to async_func_free:
+       the reference keeps it reachable for the unpin when a cycle collection finalizes the
+       function object before the frame */
+    JSFunctionBytecode *pinned;
+#endif
     JSStackFrame frame;
 } JSAsyncFunctionState;
 
@@ -18902,6 +18933,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     sf->prev_frame = rt->current_stack_frame;
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
+#ifdef QJS_LAZY_FUNCTIONS
+    /* nothing allocated since the body was loaded; unpinned on return */
+    js_function_pin(b);
+#endif
 
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP))
@@ -21679,6 +21714,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             JS_FreeValue(ctx, *pval);
         }
     }
+#ifdef QJS_LAZY_FUNCTIONS
+    /* a resumed coroutine's frame keeps the pin of async_func_init */
+    if (!(flags & JS_CALL_FLAG_GENERATOR))
+        js_function_unpin(b);
+#endif
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
@@ -21878,6 +21918,10 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     if (unlikely(!b->byte_code_buf) && js_lazy_load(ctx, b))
         return -1;
     b->called = 1;
+    /* pinned before the allocation below, which can run a GC */
+    js_function_pin(b);
+    s->pinned = b;
+    js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
 #endif
     sf->is_strict_mode = b->is_strict_mode;
     sf->is_constructor = false;
@@ -21887,8 +21931,15 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     alloc_size = sizeof(JSValue) * max_int(local_count, 1) +
         sizeof(JSVarRef *) * b->var_ref_count;
     sf->arg_buf = js_malloc(ctx, alloc_size);
-    if (!sf->arg_buf)
+    if (!sf->arg_buf) {
+#ifdef QJS_LAZY_FUNCTIONS
+        /* callers do not call async_func_free() after a failed init */
+        js_function_unpin(b);
+        s->pinned = NULL;
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+#endif
         return -1;
+    }
     sf->cur_func = js_dup(func_obj);
     s->this_val = js_dup(this_obj);
     s->argc = argc;
@@ -21918,6 +21969,10 @@ static void async_func_mark(JSRuntime *rt, JSAsyncFunctionState *s,
     sf = &s->frame;
     JS_MarkValue(rt, sf->cur_func, mark_func);
     JS_MarkValue(rt, s->this_val, mark_func);
+#ifdef QJS_LAZY_FUNCTIONS
+    if (s->pinned)
+        mark_func(rt, &s->pinned->header);
+#endif
     if (sf->cur_sp) {
         /* if the function is running, cur_sp is not known so we
            cannot mark the stack. Marking the variables is not needed
@@ -21947,6 +22002,15 @@ static void async_func_free(JSRuntime *rt, JSAsyncFunctionState *s)
         }
         js_free_rt(rt, sf->arg_buf);
     }
+#ifdef QJS_LAZY_FUNCTIONS
+    if (s->pinned) {
+        /* in a cycle collection `pinned` may be finalized already; its memory stays until the
+           collection ends, as this reference keeps its count above 0 */
+        js_function_unpin(s->pinned);
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, s->pinned));
+        s->pinned = NULL;
+    }
+#endif
     JS_FreeValueRT(rt, sf->cur_func);
     JS_FreeValueRT(rt, s->this_val);
 }
@@ -39691,8 +39755,7 @@ typedef enum BCTagEnum {
 #ifdef QJS_LAZY_FUNCTIONS
 typedef struct JSLazyPendingFunc {
     size_t pos; /* its header in dbuf */
-    JSFunctionBytecode *b;
-    int was_writing;
+    JSFunctionBytecode *b; /* pinned until its body is written */
 } JSLazyPendingFunc;
 
 typedef struct JSLazyPending {
@@ -40074,7 +40137,7 @@ static int JS_WriteFunctionTree(BCWriterState *s, size_t pos, JSFunctionBytecode
     while (done < pend.count) {
         JSLazyPendingFunc *p = &pend.tab[done++];
         i = JS_WriteFunctionTree(s, p->pos, p->b);
-        p->b->writing = p->was_writing;
+        js_function_unpin(p->b);
         if (i)
             goto fail;
     }
@@ -40084,7 +40147,7 @@ static int JS_WriteFunctionTree(BCWriterState *s, size_t pos, JSFunctionBytecode
     ret = 0;
  fail:
     for(i = done; i < pend.count; i++)
-        pend.tab[i].b->writing = pend.tab[i].was_writing;
+        js_function_unpin(pend.tab[i].b);
     js_free(s->ctx, pend.tab);
     return ret;
 }
@@ -40135,9 +40198,8 @@ static int JS_WriteFunctionSized(BCWriterState *s, JSFunctionBytecode *b,
         return -1;
     pend->tab[pend->count].pos = pos;
     pend->tab[pend->count].b = b;
-    pend->tab[pend->count].was_writing = b->writing;
     pend->count++;
-    b->writing = 1;
+    js_function_pin(b);
     return 0;
 }
 #endif
@@ -40151,16 +40213,15 @@ static int JS_WriteFunctionTag1(BCWriterState *s, JSValueConst obj);
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
-    int ret, was_writing;
+    int ret;
 
     if (!b->byte_code_buf && b->lazy_blob && js_lazy_load(s->ctx, b))
         return -1;
     if (s->lazy && s->lazy_pending)
         return JS_WriteFunctionTag1(s, obj);
-    was_writing = b->writing;
-    b->writing = 1;
+    js_function_pin(b);
     ret = JS_WriteFunctionTag1(s, obj);
-    b->writing = was_writing;
+    js_function_unpin(b);
     return ret;
 }
 
@@ -42607,18 +42668,46 @@ static void js_lazy_evict(JSRuntime *rt, JSFunctionBytecode *b)
     rt->lazy_stats.evictions++;
 }
 
-static void js_lazy_mark_stack(JSRuntime *rt, int on)
+#ifdef QJS_LAZY_STRESS
+/* test build: every frame found from the outside holds a pin (frames under construction are
+   not reachable yet, hence "at least") */
+static void js_lazy_check_frame(JSStackFrame *sf)
 {
-    JSStackFrame *sf;
-    for(sf = rt->current_stack_frame; sf; sf = sf->prev_frame) {
-        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
-            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
-            if (js_class_has_bytecode(p->class_id))
-                p->u.func.function_bytecode->on_stack = on;
-        }
+    if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(p->class_id))
+            assert(p->u.func.function_bytecode->pins != 0);
     }
 }
 
+static void js_lazy_check_pins(JSRuntime *rt)
+{
+    struct list_head *el;
+    JSStackFrame *sf;
+
+    for(sf = rt->current_stack_frame; sf; sf = sf->prev_frame)
+        js_lazy_check_frame(sf);
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION) {
+            JSAsyncFunctionData *s = (JSAsyncFunctionData *)gp;
+            if (s->is_active)
+                js_lazy_check_frame(&s->func_state.frame);
+        } else if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+            JSObject *p = (JSObject *)gp;
+            if (p->class_id == JS_CLASS_GENERATOR && p->u.generator_data &&
+                p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
+                js_lazy_check_frame(&p->u.generator_data->func_state.frame);
+            if (p->class_id == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data &&
+                p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED &&
+                p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN)
+                js_lazy_check_frame(&p->u.async_generator_data->func_state.frame);
+        }
+    }
+}
+#endif
+
+/* Drops the bodies no frame or writer pins (js_function_pin) */
 int JS_EvictFunctionBodies(JSRuntime *rt, int flags)
 {
     struct list_head *el;
@@ -42626,16 +42715,16 @@ int JS_EvictFunctionBodies(JSRuntime *rt, int flags)
 
     if (rt->gc_phase != JS_GC_PHASE_NONE)
         return 0;
-    js_lazy_mark_stack(rt, 1);
+#ifdef QJS_LAZY_STRESS
+    js_lazy_check_pins(rt);
+#endif
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
         JSFunctionBytecode *b;
         if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
             continue;
         b = (JSFunctionBytecode *)gp;
-        /* generators and async functions keep a pc into their code while suspended */
-        if (!b->lazy_blob || !b->byte_code_buf || b->on_stack || b->writing ||
-            b->func_kind != JS_FUNC_NORMAL)
+        if (!b->lazy_blob || !b->byte_code_buf || b->pins)
             continue;
         if (b->called && !(flags & JS_EVICT_ALL)) {
             b->called = 0;
@@ -42645,7 +42734,6 @@ int JS_EvictFunctionBodies(JSRuntime *rt, int flags)
         js_lazy_evict(rt, b);
         count++;
     }
-    js_lazy_mark_stack(rt, 0);
     return count;
 }
 
