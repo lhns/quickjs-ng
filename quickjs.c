@@ -2540,9 +2540,16 @@ static void arena_free_block(JSRuntime *rt, JSArena *ar, void *ptr)
     if (unlikely(ar->n_used_blocks == ar->n_blocks))
         list_add(&ar->free_link,
                  &rt->arena_state.free_arena_list[ar->block_size_idx]);
-    if (unlikely(--ar->n_used_blocks == 0)) {
-        list_del(&ar->free_link);
-        arena_page_release(rt, ar);
+    if (unlikely(--ar->n_used_blocks <= ar->n_blocks / 2)) {
+        if (ar->n_used_blocks == 0) {
+            list_del(&ar->free_link);
+            arena_page_release(rt, ar);
+        } else if (ar->n_used_blocks == ar->n_blocks / 2) {
+            /* below half full: last in line, so it can empty */
+            list_del(&ar->free_link);
+            list_add_tail(&ar->free_link,
+                          &rt->arena_state.free_arena_list[ar->block_size_idx]);
+        }
     }
 }
 
