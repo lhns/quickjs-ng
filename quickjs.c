@@ -34109,7 +34109,7 @@ static bool cts_template(CTSState *st, JSObject *p, bool goes)
     JSObject *raw = cts_raw(p);
     double cnt = 0, cooked = 0, rawb = 0;
     int64_t bytes = census_object_strings(p, &cnt, &cooked, false);
-    bool free;
+    bool released;
     if (raw)
         bytes += census_object_strings(raw, &cnt, &rawb, false);
     bytes += (int64_t)round(cooked + rawb);
@@ -34122,9 +34122,9 @@ static bool cts_template(CTSState *st, JSObject *p, bool goes)
         return false;
     c->tmpl_evicted++;
     c->tmpl_evicted_bytes += bytes;
-    free = JS_REF_COUNT(p) == 1 && !p->first_weak_ref &&
+    released = JS_REF_COUNT(p) == 1 && !p->first_weak_ref &&
         (!raw || (JS_REF_COUNT(raw) == 1 && !raw->first_weak_ref));
-    if (free) {
+    if (released) {
         c->tmpl_free++;
         c->tmpl_free_bytes += bytes;
     } else if (JS_REF_COUNT(p) > 1 || (raw && JS_REF_COUNT(raw) > 1)) {
@@ -34132,7 +34132,7 @@ static bool cts_template(CTSState *st, JSObject *p, bool goes)
     } else {
         c->tmpl_pinned_weak++;
     }
-    return free;
+    return released;
 }
 
 void JS_ComputeCodeToStore(JSRuntime *rt, int64_t *out, int count)
