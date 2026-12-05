@@ -53,6 +53,11 @@ static void check_exception(JSContext *ctx, JSValue v)
     JS_FreeValue(ctx, v);
 }
 
+/* 600 chars: a slice this long of a wide string stays wide (over JS_STRING_SLICE_LEN_MAX) */
+#define ZQ10 "zqzqzqzqzq"
+#define ZQ60 ZQ10 ZQ10 ZQ10 ZQ10 ZQ10 ZQ10
+#define ZQ600 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60
+
 /* Every test function is padded past the 64-byte "read at once" size. */
 static const char tests[] =
     "function assert(c, m) { if (!c) throw new Error('assertion failed: ' + m); }\n"
@@ -118,6 +123,11 @@ static const char tests[] =
     "eq(uniq(), 16, 'uniq'); var a1 = atoms(); evict(); gc(); var a2 = atoms();\n"
     "assert(stressed || (record_atoms ? a2 <= a1 - 2 : a2 === a1), 'atoms ' + a1 + ' -> ' + a2);\n"
     "eq(uniq(), 16, 'uniq read again');\n"
+    /* a name the page made as a wide string of 8-bit chars is the same atom when read again
+       (a regexp's source keeps its pattern's width; a slice as a key would leak its parent) */
+    "var wkey = new RegExp(('\\u0100' + 'zq'.repeat(300)).slice(1)).source, wo = {}; wo[wkey] = 7;\n"
+    "function wide(o) { var pad = [1, 2, 3, 4, 5, 6, 7, 8].length; return o." ZQ600 " + pad; }\n"
+    "eq(wide(wo), 15, 'wide'); evict(); gc(); eq(wide(wo), 15, 'wide name read again');\n"
     "'ok';\n";
 
 int main(void)

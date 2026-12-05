@@ -4263,6 +4263,9 @@ static JSAtom js_get_atom_index(JSRuntime *rt, JSAtomStruct *p)
 
 /* string case (internal). Return JS_ATOM_NULL if error. 'str' is
    freed. */
+static JSAtom __JS_NewAtomHashed(JSRuntime *rt, JSString *str, int atom_type,
+                                 uint32_t h, uint32_t h1);
+
 static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
 {
     uint32_t h, h1, i;
@@ -4306,6 +4309,20 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
             atom_type = JS_ATOM_TYPE_SYMBOL;
         }
     }
+    return __JS_NewAtomHashed(rt, str, atom_type, h, h1);
+ done:
+    if (str)
+        js_free_string(rt, str);
+    return i;
+}
+
+/* Registers `str` (consumed; NULL for an empty symbol) as a new atom of hash `h`, in bucket
+   `h1` unless a symbol: the caller has found no equal atom. */
+static JSAtom __JS_NewAtomHashed(JSRuntime *rt, JSString *str, int atom_type,
+                                 uint32_t h, uint32_t h1)
+{
+    uint32_t i;
+    JSAtomStruct *p;
 
     if (rt->atom_free_index == 0) {
         /* allow new atom entries */
@@ -4410,11 +4427,9 @@ static JSAtom __JS_NewAtom(JSRuntime *rt, JSString *str, int atom_type)
     return i;
 
  fail:
-    i = JS_ATOM_NULL;
- done:
     if (str)
         js_free_string(rt, str);
-    return i;
+    return JS_ATOM_NULL;
 }
 
 // XXX: `str` must be pure ASCII. No UTF-8 encoded strings
@@ -4429,6 +4444,41 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
     memcpy(str8(p), str, len);
     str8(p)[len] = '\0';
     return __JS_NewAtom(rt, p, atom_type);
+}
+
+/* The string atom (not a symbol) of `len` 8-bit chars at `buf`, a new reference, hashed
+   once: the string is made only when no equal atom exists. */
+static JSAtom __JS_NewAtom8(JSRuntime *rt, const uint8_t *buf, uint32_t len, int atom_type)
+{
+    uint32_t h, h1, i;
+    JSAtomStruct *p;
+    JSString *str;
+
+    h = hash_string8(buf, len, atom_type) & JS_ATOM_HASH_MASK;
+    h1 = h & (rt->atom_hash_size - 1);
+    for(i = rt->atom_hash[h1]; i != 0; i = p->hash_next) {
+        p = rt->atom_array[i];
+        if (p->hash == h && p->atom_type == atom_type && p->len == len) {
+            /* as js_string_memcmp: an atom may be wide with 8-bit contents */
+            uint32_t k = 0;
+            if (!p->is_wide_char)
+                k = memcmp(str8(p), buf, len) ? len + 1 : len;
+            else
+                while (k < len && str16(p)[k] == buf[k])
+                    k++;
+            if (k == len) {
+                if (!__JS_AtomIsConst(i))
+                    JS_REF_COUNT(p)++;
+                return i;
+            }
+        }
+    }
+    str = js_alloc_string_rt(rt, len, 0);
+    if (!str)
+        return JS_ATOM_NULL;
+    memcpy(str8(str), buf, len);
+    str8(str)[len] = '\0';
+    return __JS_NewAtomHashed(rt, str, atom_type, h, h1);
 }
 
 // XXX: `str` must be raw 8-bit contents. No UTF-8 encoded strings
@@ -41964,7 +42014,7 @@ static int bc_get_atom_entry(BCReaderState *s, JSAtom *patom);
    what the body keeps holds its own references. */
 static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
 {
-    JSAtom *outer = s->idx_to_atom, *tab = NULL;
+    JSAtom *outer = s->idx_to_atom, small[64], *tab = small;
     uint32_t outer_count = s->idx_to_atom_count, count, i, n = 0;
     int ret = -1;
 
@@ -41975,7 +42025,7 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
         bc_read_error_end(s);
         return -1;
     }
-    if (count) {
+    if (count > countof(small)) {
         tab = js_malloc(s->ctx, sizeof(*tab) * count);
         if (!tab)
             return -1;
@@ -41992,7 +42042,8 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
  done:
     for(i = 0; i < n; i++)
         JS_FreeAtom(s->ctx, tab[i]);
-    js_free(s->ctx, tab);
+    if (tab != small)
+        js_free(s->ctx, tab);
     return ret;
 }
 #else
@@ -42767,10 +42818,22 @@ static int bc_get_atom_entry(BCReaderState *s, JSAtom *patom)
             JS_ThrowInternalError(s->ctx, "invalid symbol type %d", type);
             return -1;
         }
-        p = JS_ReadString(s);
-        if (!p)
+        const uint8_t *start = s->ptr;
+        uint32_t len;
+        if (bc_get_leb128(s, &len))
             return -1;
-        atom = __JS_NewAtom(s->ctx->rt, p, type);
+        if (type < JS_ATOM_TYPE_SYMBOL && !(len & 1) && (len >> 1) <= JS_STRING_LEN_MAX &&
+            (len >> 1) <= s->buf_end - s->ptr) {
+            /* 8-bit: interned from the bytes, a string only for a new atom */
+            atom = __JS_NewAtom8(s->ctx->rt, s->ptr, len >> 1, type);
+            s->ptr += len >> 1;
+        } else {
+            s->ptr = start;
+            p = JS_ReadString(s);
+            if (!p)
+                return -1;
+            atom = __JS_NewAtom(s->ctx->rt, p, type);
+        }
     }
     if (atom == JS_ATOM_NULL)
         return s->error_state = -1;
