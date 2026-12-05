@@ -3442,8 +3442,9 @@ void JS_FreeRuntime(JSRuntime *rt)
 #ifdef QJS_LAZY_FORCE
     /* test build: show that the lazy paths ran */
     if (getenv("QJS_LAZY_STATS"))
-        fprintf(stderr, "lazy: %" PRIu64 " stubs, %" PRIu64 " loads, %" PRIu64 " evictions\n",
-                rt->lazy_stats.stubs, rt->lazy_stats.loads, rt->lazy_stats.evictions);
+        fprintf(stderr, "lazy: %" PRIu64 " stubs, %" PRIu64 " loads, %" PRIu64 " evictions, %"
+                PRIu64 " pool entries given back\n", rt->lazy_stats.stubs,
+                rt->lazy_stats.loads, rt->lazy_stats.evictions, rt->lazy_stats.given_back);
 #endif
     struct list_head *el, *el1;
     bool leak = false;
@@ -41692,7 +41693,7 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
     JSValue *cpool = NULL;
     uint8_t *code = NULL, *pc2line = NULL;
     char *source = NULL;
-    int i, local_count, cpool_count, vars_read = 0, cpool_read = 0, code_pos = 0;
+    int i, local_count, cpool_count, vars_read = 0, code_pos = 0, empty = 0;
     int pos, len, op, fidx, keep_source;
     uint32_t idx, entry_len;
     uint64_t size;
@@ -41764,7 +41765,10 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
         if (vd->is_captured && bc_get_leb128_u16(s, &vd->var_ref_idx))
             goto fail;
     }
-    if (!b->cpool && cpool_count) {
+    /* a kept pool: its given-back slots are read into `cpool` and filled at the end */
+    for(i = 0; b->cpool && i < cpool_count; i++)
+        empty += JS_IsUninitialized(b->cpool[i]);
+    if ((!b->cpool && cpool_count) || empty) {
         if (cpool_count > s->buf_end - s->ptr) {
             /* each entry takes at least its length byte */
             bc_read_error_end(s);
@@ -41782,7 +41786,7 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
             goto fail;
         }
         entry = s->ptr;
-        if (!cpool) {
+        if (!cpool || (b->cpool && !JS_IsUninitialized(b->cpool[i]))) {
             /* kept in the stub's pool */
             s->ptr += entry_len;
             continue;
@@ -41790,9 +41794,10 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
         s->func_depth++;
         cpool[i] = JS_ReadObjectRec(s);
         s->func_depth--;
-        if (JS_IsException(cpool[i]))
+        if (JS_IsException(cpool[i])) {
+            cpool[i] = JS_UNDEFINED;
             goto fail;
-        cpool_read++;
+        }
         if (s->ptr != entry + entry_len) {
             JS_ThrowSyntaxError(ctx, "invalid constant pool entry");
             goto fail;
@@ -41844,7 +41849,13 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
     r->pc2line_buf = rc.pc2line_len ? pc2line : NULL;
     /* without a kept source, source_len still says where js_lazy_source finds it */
     r->source = keep_source ? source : NULL;
-    if (cpool) {
+    if (cpool && b->cpool) {
+        for(i = 0; i < cpool_count; i++) {
+            if (JS_IsUninitialized(b->cpool[i]))
+                b->cpool[i] = cpool[i];
+        }
+        js_free(ctx, cpool);
+    } else if (cpool) {
         b->cpool = cpool;
         b->cpool_count = cpool_count;
     }
@@ -41856,7 +41867,7 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
     for(i = 0; i < vars_read; i++)
         JS_FreeAtom(ctx, vardefs[i].var_name);
     js_free(ctx, r);
-    for(i = 0; i < cpool_read; i++)
+    for(i = 0; cpool && i < cpool_count; i++)
         JS_FreeValue(ctx, cpool[i]);
     js_free(ctx, cpool);
     JS_FreeAtom(ctx, rc.filename);
@@ -42875,6 +42886,103 @@ static void js_lazy_evict(JSRuntime *rt, JSFunctionBytecode *b)
     rt->lazy_stats.evictions++;
 }
 
+/* What a record's pool may give back (code-to-store.md section 2): only what no program can
+   tell apart from the entry a reload makes again. */
+static bool js_pool_entry_can_go(JSValueConst v);
+
+/* A template object: its cooked and raw arrays held only by the pool, the cooked one by it
+   and the raw one by the cooked one, and neither a weak key or target. */
+static bool js_template_can_go(JSObject *p)
+{
+    JSShapeProperty *prs;
+    JSObject *raw = NULL;
+    int i;
+
+    if (p->class_id != JS_CLASS_ARRAY || JS_REF_COUNT(p) != 1 || p->first_weak_ref)
+        return false;
+    prs = get_shape_prop(p->shape);
+    for(i = 0; i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_raw && !(prs->flags & JS_PROP_TMASK) &&
+            JS_VALUE_GET_TAG(p->prop[i].u.value) == JS_TAG_OBJECT) {
+            raw = JS_VALUE_GET_OBJ(p->prop[i].u.value);
+            break;
+        }
+    }
+    return raw && raw->class_id == JS_CLASS_ARRAY && JS_REF_COUNT(raw) == 1 &&
+        !raw->first_weak_ref;
+}
+
+/* A nested header: no closure made from it lives (each holds a reference), no frame pins it,
+   and everything in its own pool can go too; otherwise reading it again would make a second
+   header and that one a second template object for the same site. */
+static bool js_header_can_go(JSFunctionBytecode *b)
+{
+    int i;
+
+    if (JS_REF_COUNT(b) != 1 || b->pins || !b->lazy_blob || !b->is_sized)
+        return false;
+    for(i = 0; i < b->cpool_count; i++) {
+        if (!js_pool_entry_can_go(b->cpool[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool js_pool_entry_can_go(JSValueConst v)
+{
+    switch(JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_STRING:
+    case JS_TAG_BIG_INT:
+    case JS_TAG_SHORT_BIG_INT:
+    case JS_TAG_INT:
+    case JS_TAG_FLOAT64:
+    case JS_TAG_BOOL:
+    case JS_TAG_NULL:
+    case JS_TAG_UNDEFINED:
+    case JS_TAG_UNINITIALIZED:
+        return true;
+    case JS_TAG_OBJECT:
+        return js_template_can_go(JS_VALUE_GET_OBJ(v));
+    case JS_TAG_FUNCTION_BYTECODE:
+        return js_header_can_go(JS_VALUE_GET_PTR(v));
+    default:
+        return false;
+    }
+}
+
+/* Empties the slots of `b`'s pool (b has no record) whose entries can go, and frees the pool
+   when every slot is empty. Objects and headers move to `doomed`, out of gc_obj_list, and are
+   freed after the walk over it; a reload reads only the empty slots again. */
+static void js_pool_give_back(JSRuntime *rt, JSFunctionBytecode *b, struct list_head *doomed)
+{
+    int i, kept = 0;
+
+    for(i = 0; i < b->cpool_count; i++) {
+        JSValue v = b->cpool[i];
+        if (JS_IsUninitialized(v))
+            continue;
+        if (!js_pool_entry_can_go(v)) {
+            kept++;
+            continue;
+        }
+        b->cpool[i] = JS_UNINITIALIZED;
+        rt->lazy_stats.given_back++;
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ||
+            JS_VALUE_GET_TAG(v) == JS_TAG_FUNCTION_BYTECODE) {
+            JSGCObjectHeader *gp = JS_VALUE_GET_PTR(v);
+            list_del(&gp->link);
+            list_add_tail(&gp->link, doomed);
+        } else {
+            JS_FreeValueRT(rt, v);
+        }
+    }
+    if (!kept) {
+        js_free_rt(rt, b->cpool);
+        b->cpool = NULL;
+        b->cpool_count = 0;
+    }
+}
+
 #ifdef QJS_LAZY_STRESS
 /* test build: every frame found from the outside holds a pin (frames under construction are
    not reachable yet, hence "at least") */
@@ -42914,10 +43022,12 @@ static void js_lazy_check_pins(JSRuntime *rt)
 }
 #endif
 
-/* Drops the bodies no frame or writer pins (js_function_pin) */
+/* Drops the bodies no frame or writer pins (js_function_pin), and gives back what the pools
+   of bodiless functions may (js_pool_give_back), theirs from earlier passes too: a template
+   or nested header may have lost its last other holder since. */
 int JS_EvictFunctionBodies(JSRuntime *rt, int flags)
 {
-    struct list_head *el;
+    struct list_head *el, doomed;
     int count = 0;
 
     if (rt->gc_phase != JS_GC_PHASE_NONE)
@@ -42925,21 +43035,36 @@ int JS_EvictFunctionBodies(JSRuntime *rt, int flags)
 #ifdef QJS_LAZY_STRESS
     js_lazy_check_pins(rt);
 #endif
+    init_list_head(&doomed);
+    /* el itself never moves to `doomed` (only entries of its own pool do), so el->next stays
+       valid */
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
         JSFunctionBytecode *b;
         if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
             continue;
         b = (JSFunctionBytecode *)gp;
-        if (!b->lazy_blob || !b->rec || b->pins)
+        if (!b->lazy_blob || b->pins)
             continue;
-        if (b->called && !(flags & JS_EVICT_ALL)) {
+        if (b->rec) {
+            if (b->called && !(flags & JS_EVICT_ALL)) {
+                b->called = 0;
+                continue;
+            }
             b->called = 0;
-            continue;
+            js_lazy_evict(rt, b);
+            count++;
         }
-        b->called = 0;
-        js_lazy_evict(rt, b);
-        count++;
+        if (b->is_sized && b->cpool)
+            js_pool_give_back(rt, b, &doomed);
+    }
+    /* each held only by the slot it left */
+    while (!list_empty(&doomed)) {
+        JSGCObjectHeader *gp = list_entry(doomed.next, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, gp));
+        else
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, gp));
     }
     return count;
 }

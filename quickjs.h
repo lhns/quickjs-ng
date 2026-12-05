@@ -1371,6 +1371,7 @@ typedef struct JSLazyStats {
     uint64_t loads;      /* bodies read later */
     uint64_t evictions;  /* bodies dropped */
     uint64_t bytes_read; /* bytes the loads read from the store */
+    uint64_t given_back; /* pool entries given back with an evicted body (read again on reload) */
 } JSLazyStats;
 JS_EXTERN void JS_GetLazyStats(JSRuntime *rt, JSLazyStats *stats);
 /* With a store set, every script and module this runtime compiles (not direct eval) is
