@@ -39867,8 +39867,16 @@ typedef enum BCTagEnum {
 } BCTagEnum;
 
 #define BC_VERSION 28
+#if defined(QJS_LAZY_RECORD_ATOMS) && !defined(QJS_LAZY_FUNCTIONS)
+#error "QJS_LAZY_RECORD_ATOMS needs QJS_LAZY_FUNCTIONS"
+#endif
 #ifdef QJS_LAZY_FUNCTIONS
+#ifdef QJS_LAZY_RECORD_ATOMS
+/* format 2 with each body's atoms in the body (ADR 0025, chunk 3) */
+#define BC_VERSION_LAZY (BC_VERSION | 0x20 | 0x40 | 0x80)
+#else
 #define BC_VERSION_LAZY (BC_VERSION | 0x40 | 0x80) /* format 2: ADR 0025 */
+#endif
 #endif
 
 #ifdef QJS_LAZY_FUNCTIONS
@@ -39897,6 +39905,14 @@ typedef struct BCWriterState {
     struct JSLazyPending *lazy_pending;
     /* where the top-level function's body ends (before the atom table is put in front) */
     size_t lazy_head_end;
+#ifdef QJS_LAZY_RECORD_ATOMS
+    /* the atom table of the body being written, swapped with the blob's around it; kept
+       allocated from one body to the next */
+    uint32_t *body_atom_to_idx;
+    int body_atom_to_idx_size;
+    JSAtom *body_idx_to_atom;
+    int body_idx_to_atom_size;
+#endif
 #endif
     uint32_t first_atom;
     uint32_t *atom_to_idx;
@@ -40226,7 +40242,7 @@ static int bc_put_len_before(BCWriterState *s, size_t start, int first_pending)
 /* `prefix` gets the bytes this body has over format 1's (BC_FUNC_SIZED): the counts and
    position that moved here from the header, and each pool entry's length instead of the
    pool's u32 size. */
-static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b, uint32_t *prefix)
+static int JS_WriteFunctionBody1(BCWriterState *s, JSFunctionBytecode *b, uint32_t *prefix)
 {
     JSFunctionRecord *r = b->rec;
     int local_count = r->vardefs ? r->arg_count + r->var_count : 0;
@@ -40294,6 +40310,73 @@ static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b, uint32_
     }
     return s->dbuf.error ? -1 : 0;
 }
+
+#ifdef QJS_LAZY_RECORD_ATOMS
+static void bc_put_atom_entry(BCWriterState *s, JSAtom atom);
+
+static void bc_swap_body_atoms(BCWriterState *s)
+{
+    uint32_t *map = s->atom_to_idx;
+    JSAtom *tab = s->idx_to_atom;
+    int map_size = s->atom_to_idx_size, tab_size = s->idx_to_atom_size;
+
+    s->atom_to_idx = s->body_atom_to_idx;
+    s->atom_to_idx_size = s->body_atom_to_idx_size;
+    s->idx_to_atom = s->body_idx_to_atom;
+    s->idx_to_atom_size = s->body_idx_to_atom_size;
+    s->body_atom_to_idx = map;
+    s->body_atom_to_idx_size = map_size;
+    s->body_idx_to_atom = tab;
+    s->body_idx_to_atom_size = tab_size;
+}
+
+/* With QJS_LAZY_RECORD_ATOMS a body starts with its own atom table (leb count, entries as in
+   the blob's), and its atom indexes are into it: the blob keeps no table for its bodies, and
+   a read interns what the body uses and drops the table (ADR 0025, chunk 3). */
+static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b, uint32_t *prefix)
+{
+    JSLazyPending *pend = s->lazy_pending;
+    size_t start = s->dbuf.size, table, len;
+    int outer_count = s->idx_to_atom_count, count, i, ret;
+
+    bc_swap_body_atoms(s);
+    s->idx_to_atom_count = 0;
+    ret = JS_WriteFunctionBody1(s, b, prefix);
+    count = s->idx_to_atom_count;
+    /* the table, after the body for now */
+    table = s->dbuf.size;
+    if (!ret) {
+        bc_put_leb128(s, count);
+        for(i = 0; i < count; i++)
+            bc_put_atom_entry(s, s->idx_to_atom[i]);
+    }
+    /* the map is all zero again for the next body */
+    for(i = 0; i < count; i++)
+        s->atom_to_idx[s->idx_to_atom[i] - s->first_atom] = 0;
+    bc_swap_body_atoms(s);
+    s->idx_to_atom_count = outer_count;
+    if (ret || s->dbuf.error)
+        return -1;
+    /* move it to the front: the body after it, and the nested headers in its pool with it */
+    len = s->dbuf.size - table;
+    if (dbuf_claim(&s->dbuf, len))
+        return -1;
+    memcpy(s->dbuf.buf + s->dbuf.size, s->dbuf.buf + table, len);
+    memmove(s->dbuf.buf + start + len, s->dbuf.buf + start, table - start);
+    memcpy(s->dbuf.buf + start, s->dbuf.buf + s->dbuf.size, len);
+    if (pend) {
+        for(i = 0; i < pend->count; i++) {
+            if (pend->tab[i].pos >= start)
+                pend->tab[i].pos += len;
+        }
+    }
+    /* the table is read before the body: not a part min_size measures */
+    *prefix += len;
+    return 0;
+}
+#else
+#define JS_WriteFunctionBody JS_WriteFunctionBody1
+#endif
 
 /* Writes the body of `b`, whose header starts at `pos`, then the bodies of its nested
    functions, and fills in the header's offsets. */
@@ -40862,9 +40945,27 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
 }
 
 /* create the atom table */
+/* One entry of an atom table: a constant atom by number, any other as its type and string. */
+static void bc_put_atom_entry(BCWriterState *s, JSAtom atom)
+{
+    if (__JS_AtomIsConst(atom)) {
+        if (atom < 64) {
+            bc_put_u8(s, 0x80 | atom);
+        } else {
+            bc_put_u8(s, 0xC0 | (atom & 0x3F));
+            bc_put_leb128(s, atom >> 6);
+        }
+    } else {
+        JSAtomStruct *p = s->ctx->rt->atom_array[atom];
+        uint8_t type = p->atom_type;
+        assert(type != JS_ATOM_TYPE_PRIVATE);
+        bc_put_u8(s, type);
+        JS_WriteString(s, p);
+    }
+}
+
 static int JS_WriteObjectAtoms(BCWriterState *s)
 {
-    JSRuntime *rt = s->ctx->rt;
     DynBuf dbuf1;
     int i, atoms_size;
 
@@ -40878,23 +40979,8 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
     bc_put_u32(s, 0); // checksum, filled in after serialization
 
     bc_put_leb128(s, s->idx_to_atom_count);
-    for(i = 0; i < s->idx_to_atom_count; i++) {
-        JSAtom atom = s->idx_to_atom[i];
-        if (__JS_AtomIsConst(atom)) {
-            if (atom < 64) {
-                bc_put_u8(s, 0x80 | atom);
-            } else {
-                bc_put_u8(s, 0xC0 | (atom & 0x3F));
-                bc_put_leb128(s, atom >> 6);
-            }
-        } else {
-            JSAtomStruct *p = rt->atom_array[atom];
-            uint8_t type = p->atom_type;
-            assert(type != JS_ATOM_TYPE_PRIVATE);
-            bc_put_u8(s, type);
-            JS_WriteString(s, p);
-        }
-    }
+    for(i = 0; i < s->idx_to_atom_count; i++)
+        bc_put_atom_entry(s, s->idx_to_atom[i]);
     /* XXX: should check for OOM in above phase */
 
     /* move the atoms at the start */
@@ -40968,6 +41054,10 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     js_object_list_end(ctx, &s->object_list);
     js_free(ctx, s->atom_to_idx);
     js_free(ctx, s->idx_to_atom);
+#ifdef QJS_LAZY_RECORD_ATOMS
+    js_free(ctx, s->body_atom_to_idx);
+    js_free(ctx, s->body_idx_to_atom);
+#endif
     *psize = s->dbuf.size;
     if (psab_tab) {
         psab_tab->tab = s->sab_tab;
@@ -40994,6 +41084,10 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     js_object_list_end(ctx, &s->object_list);
     js_free(ctx, s->atom_to_idx);
     js_free(ctx, s->idx_to_atom);
+#ifdef QJS_LAZY_RECORD_ATOMS
+    js_free(ctx, s->body_atom_to_idx);
+    js_free(ctx, s->body_idx_to_atom);
+#endif
     dbuf_free(&s->dbuf);
     *psize = 0;
     if (psab_tab) {
@@ -41684,7 +41778,7 @@ static void bc_lazy_flags(JSFunctionBytecode *b, uint16_t v16, int *has_debug)
    complete, so a GC during the read sees a stub without a record. On failure `b` is unchanged.
    A constant pool `b` already has (after an eviction) is skipped entry by entry, not read
    again. */
-static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
+static int JS_ReadFunctionBody1(BCReaderState *s, JSFunctionBytecode *b)
 {
     JSContext *ctx = s->ctx;
     JSFunctionRecord rc, *r = NULL;
@@ -41862,6 +41956,48 @@ static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
     JS_FreeAtom(ctx, rc.filename);
     return -1;
 }
+
+#ifdef QJS_LAZY_RECORD_ATOMS
+static int bc_get_atom_entry(BCReaderState *s, JSAtom *patom);
+
+/* The body's own atom table first (JS_WriteFunctionBody): interned for the read, then dropped;
+   what the body keeps holds its own references. */
+static int JS_ReadFunctionBody(BCReaderState *s, JSFunctionBytecode *b)
+{
+    JSAtom *outer = s->idx_to_atom, *tab = NULL;
+    uint32_t outer_count = s->idx_to_atom_count, count, i, n = 0;
+    int ret = -1;
+
+    if (bc_get_leb128(s, &count))
+        return -1;
+    if (count > s->buf_end - s->ptr) {
+        /* each entry takes at least a byte */
+        bc_read_error_end(s);
+        return -1;
+    }
+    if (count) {
+        tab = js_malloc(s->ctx, sizeof(*tab) * count);
+        if (!tab)
+            return -1;
+    }
+    for(; n < count; n++) {
+        if (bc_get_atom_entry(s, &tab[n]))
+            goto done;
+    }
+    s->idx_to_atom = tab;
+    s->idx_to_atom_count = count;
+    ret = JS_ReadFunctionBody1(s, b);
+    s->idx_to_atom = outer;
+    s->idx_to_atom_count = outer_count;
+ done:
+    for(i = 0; i < n; i++)
+        JS_FreeAtom(s->ctx, tab[i]);
+    js_free(s->ctx, tab);
+    return ret;
+}
+#else
+#define JS_ReadFunctionBody JS_ReadFunctionBody1
+#endif
 
 /* Reads the body of `b` at `off` (in the blob) of `len` bytes: from the buffer being read if
    it holds the body, else through the blob's store. */
@@ -42608,10 +42744,43 @@ static JSValue JS_ReadObjectRec(BCReaderState *s)
     return obj;
 }
 
+/* One entry of an atom table (bc_put_atom_entry), interned: a new reference. */
+static int bc_get_atom_entry(BCReaderState *s, JSAtom *patom)
+{
+    uint8_t type;
+    JSString *p;
+    JSAtom atom;
+
+    if (bc_get_u8(s, &type))
+        return -1;
+    if (type & 0x80) {
+        atom = 0;
+        if ((type & 0x40) && bc_get_leb128(s, &atom))
+            return -1;
+        atom = (atom << 6) | (type & 0x3F);
+        if (!__JS_AtomIsConst(atom)) {
+            JS_ThrowInternalError(s->ctx, "out of range atom");
+            return -1;
+        }
+    } else {
+        if (type < JS_ATOM_TYPE_STRING || type >= JS_ATOM_TYPE_PRIVATE) {
+            JS_ThrowInternalError(s->ctx, "invalid symbol type %d", type);
+            return -1;
+        }
+        p = JS_ReadString(s);
+        if (!p)
+            return -1;
+        atom = __JS_NewAtom(s->ctx->rt, p, type);
+    }
+    if (atom == JS_ATOM_NULL)
+        return s->error_state = -1;
+    *patom = atom;
+    return 0;
+}
+
 static int JS_ReadObjectAtoms(BCReaderState *s)
 {
-    uint8_t v8, type;
-    JSString *p;
+    uint8_t v8;
     uint32_t h;
     int i;
     JSAtom atom;
@@ -42653,30 +42822,8 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
             return s->error_state = -1;
     }
     for(i = 0; i < s->idx_to_atom_count; i++) {
-        if (bc_get_u8(s, &type)) {
+        if (bc_get_atom_entry(s, &atom))
             return -1;
-        }
-        if (type & 0x80) {
-            atom = 0;
-            if ((type & 0x40) && bc_get_leb128(s, &atom))
-                return -1;
-            atom = (atom << 6) | (type & 0x3F);
-            if (!__JS_AtomIsConst(atom)) {
-                JS_ThrowInternalError(s->ctx, "out of range atom");
-                return -1;
-            }
-        } else {
-            if (type < JS_ATOM_TYPE_STRING || type >= JS_ATOM_TYPE_PRIVATE) {
-                JS_ThrowInternalError(s->ctx, "invalid symbol type %d", type);
-                return -1;
-            }
-            p = JS_ReadString(s);
-            if (!p)
-                return -1;
-            atom = __JS_NewAtom(s->ctx->rt, p, type);
-        }
-        if (atom == JS_ATOM_NULL)
-            return s->error_state = -1;
         s->idx_to_atom[i] = atom;
     }
     bc_read_trace(s, "}\n");
@@ -42852,14 +42999,20 @@ static JSValue JS_ReadObjectLazy2(JSContext *ctx, const uint8_t *buf, size_t buf
     } else {
         obj = JS_ReadObjectRec(s);
     }
-    /* the atom table moves to the blob, for the bodies read later */
     blob->first_atom = s->first_atom;
+#ifdef QJS_LAZY_RECORD_ATOMS
+    /* the bodies carry their own atoms: the head's go with the reader */
+    blob->atoms = NULL;
+    blob->atom_count = 0;
+#else
+    /* the atom table moves to the blob, for the bodies read later */
     blob->atom_count = s->idx_to_atom_count;
     blob->atoms = s->idx_to_atom;
     s->idx_to_atom = NULL;
     s->idx_to_atom_count = 0;
     if (!blob->atoms)
         blob->atom_count = 0;
+#endif
     bc_reader_free(s);
     js_free(ctx, s->sab_tab);
     js_lazy_blob_free(ctx->rt, blob);

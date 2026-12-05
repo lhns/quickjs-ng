@@ -27,6 +27,13 @@ static JSValue js_loads(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     return JS_NewInt64(ctx, (int64_t)st.loads);
 }
 
+static JSValue js_atoms(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSMemoryUsage mu;
+    JS_ComputeMemoryUsage(JS_GetRuntime(ctx), &mu);
+    return JS_NewInt64(ctx, mu.atom_count);
+}
+
 static JSValue js_gc(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     JS_RunGC(JS_GetRuntime(ctx));
@@ -104,6 +111,13 @@ static const char tests[] =
     "var p1 = pool(); evict(); var p2 = pool();\n"
     "eq(p2.slice(0, 4).join(','), 'str8,9.5,12345678901234567890,x+', 'pool values');\n"
     "eq(p2[6], p1[6], 'own template kept');\n"
+    /* with the atoms in the record (QJS_LAZY_RECORD_ATOMS), names only an evicted body uses
+       are freed with it and interned again when it is read */
+    "function uniq() { var pad = [1, 2, 3, 4, 5, 6, 7, 8].length, o = {};\n"
+    "  o.zqOnlyInUniqA = pad; o.zqOnlyInUniqB = pad; return o.zqOnlyInUniqA + o.zqOnlyInUniqB; }\n"
+    "eq(uniq(), 16, 'uniq'); var a1 = atoms(); evict(); gc(); var a2 = atoms();\n"
+    "assert(stressed || (record_atoms ? a2 <= a1 - 2 : a2 === a1), 'atoms ' + a1 + ' -> ' + a2);\n"
+    "eq(uniq(), 16, 'uniq read again');\n"
     "'ok';\n";
 
 int main(void)
@@ -114,6 +128,12 @@ int main(void)
     JS_SetPropertyStr(ctx, g, "evict", JS_NewCFunction(ctx, js_evict, "evict", 0));
     JS_SetPropertyStr(ctx, g, "loads", JS_NewCFunction(ctx, js_loads, "loads", 0));
     JS_SetPropertyStr(ctx, g, "gc", JS_NewCFunction(ctx, js_gc, "gc", 0));
+    JS_SetPropertyStr(ctx, g, "atoms", JS_NewCFunction(ctx, js_atoms, "atoms", 0));
+#ifdef QJS_LAZY_RECORD_ATOMS
+    JS_SetPropertyStr(ctx, g, "record_atoms", JS_TRUE);
+#else
+    JS_SetPropertyStr(ctx, g, "record_atoms", JS_FALSE);
+#endif
 #ifdef QJS_LAZY_STRESS
     JS_SetPropertyStr(ctx, g, "stressed", JS_TRUE);
 #else
