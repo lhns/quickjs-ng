@@ -34,6 +34,22 @@ static JSValue js_atoms(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     return JS_NewInt64(ctx, mu.atom_count);
 }
 
+static JSValue js_used(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSMemoryUsage mu;
+    JS_ComputeMemoryUsage(JS_GetRuntime(ctx), &mu);
+    return JS_NewInt64(ctx, mu.malloc_size);
+}
+
+static JSValue js_limit(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int64_t n;
+    if (JS_ToInt64(ctx, &n, argv[0]))
+        return JS_EXCEPTION;
+    JS_SetMemoryLimit(JS_GetRuntime(ctx), n);
+    return JS_UNDEFINED;
+}
+
 static JSValue js_gc(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     JS_RunGC(JS_GetRuntime(ctx));
@@ -57,6 +73,7 @@ static void check_exception(JSContext *ctx, JSValue v)
 #define ZQ10 "zqzqzqzqzq"
 #define ZQ60 ZQ10 ZQ10 ZQ10 ZQ10 ZQ10 ZQ10
 #define ZQ600 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60 ZQ60
+#define ZQ6000 ZQ600 ZQ600 ZQ600 ZQ600 ZQ600 ZQ600 ZQ600 ZQ600 ZQ600 ZQ600
 
 /* Every test function is padded past the 64-byte "read at once" size. */
 static const char tests[] =
@@ -128,6 +145,24 @@ static const char tests[] =
     "var wkey = new RegExp(('\\u0100' + 'zq'.repeat(300)).slice(1)).source, wo = {}; wo[wkey] = 7;\n"
     "function wide(o) { var pad = [1, 2, 3, 4, 5, 6, 7, 8].length; return o." ZQ600 " + pad; }\n"
     "eq(wide(wo), 15, 'wide'); evict(); gc(); eq(wide(wo), 15, 'wide name read again');\n"
+    /* atom tables around the reader's 64 on the stack: 40 to 80 names of their own each */
+    "for (var n = 40; n <= 80; n++) {\n"
+    "  var src = 'function many' + n + '() { var pad = [1, 2, 3, 4, 5, 6, 7, 8].length, o = {};';\n"
+    "  for (var j = 0; j < n; j++) src += ' o.zqm' + n + '_' + j + ' = pad;';\n"
+    "  (0, eval)(src + ' return Object.keys(o).length + pad; }'); }\n"
+    "for (var n = 40; n <= 80; n++) eq(globalThis['many' + n](), n + 8, 'many' + n);\n"
+    "var lm = loads(); evict(); gc();\n"
+    "for (var n = 40; n <= 80; n++) eq(globalThis['many' + n](), n + 8, 'many read again ' + n);\n"
+    "assert(stressed || loads() >= lm + 41, 'the many were read again');\n"
+    /* a read that runs out of memory throws, at whichever allocation fails (a 6000-char name
+       is the largest): an InternalError, or null when even that does not fit */
+    "function oomer() { var pad = [1, 2, 3, 4, 5, 6, 7, 8].length, o = {};\n"
+    "  o." ZQ6000 " = pad; return o." ZQ6000 "; }\n"
+    "eq(oomer(), 8, 'oomer'); var failed = 0;\n"
+    "for (var k = 0; k < 96; k++) { evict(); gc(); var r, base = used(); limit(base + k * 256);\n"
+    "  try { r = oomer(); } catch (e) { r = e; } limit(0);\n"
+    "  assert(r === 8 || r === null || r instanceof InternalError,'a failed read throws: ' + r); if (r !== 8) failed++; }\n"
+    "assert(stressed || failed > 0, 'the limit failed some reads'); eq(oomer(), 8, 'oomer after');\n"
     "'ok';\n";
 
 int main(void)
@@ -139,6 +174,8 @@ int main(void)
     JS_SetPropertyStr(ctx, g, "loads", JS_NewCFunction(ctx, js_loads, "loads", 0));
     JS_SetPropertyStr(ctx, g, "gc", JS_NewCFunction(ctx, js_gc, "gc", 0));
     JS_SetPropertyStr(ctx, g, "atoms", JS_NewCFunction(ctx, js_atoms, "atoms", 0));
+    JS_SetPropertyStr(ctx, g, "used", JS_NewCFunction(ctx, js_used, "used", 0));
+    JS_SetPropertyStr(ctx, g, "limit", JS_NewCFunction(ctx, js_limit, "limit", 1));
 #ifdef QJS_LAZY_RECORD_ATOMS
     JS_SetPropertyStr(ctx, g, "record_atoms", JS_TRUE);
 #else

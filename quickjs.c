@@ -40397,8 +40397,17 @@ static int JS_WriteFunctionBody(BCWriterState *s, JSFunctionBytecode *b, uint32_
     table = s->dbuf.size;
     if (!ret) {
         bc_put_leb128(s, count);
-        for(i = 0; i < count; i++)
-            bc_put_atom_entry(s, s->idx_to_atom[i]);
+        for(i = 0; i < count; i++) {
+            JSAtom atom = s->idx_to_atom[i];
+            /* a read would make a new symbol each time: a body may name none of its own */
+            if (!__JS_AtomIsConst(atom) &&
+                s->ctx->rt->atom_array[atom]->atom_type == JS_ATOM_TYPE_SYMBOL) {
+                JS_ThrowInternalError(s->ctx, "a function body uses a symbol atom");
+                ret = -1;
+                break;
+            }
+            bc_put_atom_entry(s, atom);
+        }
     }
     /* the map is all zero again for the next body */
     for(i = 0; i < count; i++)
@@ -42827,6 +42836,9 @@ static int bc_get_atom_entry(BCReaderState *s, JSAtom *patom)
             /* 8-bit: interned from the bytes, a string only for a new atom */
             atom = __JS_NewAtom8(s->ctx->rt, s->ptr, len >> 1, type);
             s->ptr += len >> 1;
+            /* its string comes from js_malloc_rt, which does not throw */
+            if (atom == JS_ATOM_NULL && !JS_HasException(s->ctx))
+                JS_ThrowOutOfMemory(s->ctx);
         } else {
             s->ptr = start;
             p = JS_ReadString(s);
