@@ -7044,8 +7044,11 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
     p->shape = sh;
-    p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
-    if (unlikely(!p->prop)) {
+    /* an object without properties gets its array with the first one (add_property);
+       an array always has one, for the length it is given below without a check */
+    p->prop = NULL;
+    if ((sh->prop_count != 0 || class_id == JS_CLASS_ARRAY) &&
+        unlikely(!(p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size)))) {
         js_free(ctx, p);
     fail:
         if (props) {
@@ -7086,7 +7089,6 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
         }
         break;
     case JS_CLASS_C_FUNCTION:
-        p->prop[0].u.value = JS_UNDEFINED;
         break;
     case JS_CLASS_ARGUMENTS:
     case JS_CLASS_MAPPED_ARGUMENTS:
@@ -11104,7 +11106,7 @@ static JSProperty *add_property(JSContext *ctx,
         if (new_sh) {
             /* matching shape found: use it */
             /*  the property array may need to be resized */
-            if (new_sh->prop_size != sh->prop_size) {
+            if (new_sh->prop_size != sh->prop_size || !p->prop) {
                 JSProperty *new_prop;
                 new_prop = js_realloc(ctx, p->prop, sizeof(p->prop[0]) *
                                       new_sh->prop_size);
@@ -11128,6 +11130,13 @@ static JSProperty *add_property(JSContext *ctx,
         }
     }
     assert(JS_REF_COUNT(p->shape) == 1);
+    if (!p->prop && p->shape->prop_count < p->shape->prop_size) {
+        /* the first property: the array at the shape's size, as at creation before
+           (a full shape is grown by add_shape_property, from NULL) */
+        p->prop = js_malloc(ctx, sizeof(JSProperty) * p->shape->prop_size);
+        if (!p->prop)
+            return NULL;
+    }
     if (add_shape_property(ctx, &p->shape, p, prop, prop_flags))
         return NULL;
     return &p->prop[p->shape->prop_count - 1];
