@@ -861,6 +861,21 @@ struct JSStringRope {
     JSValue right;        /* might be the empty string */
 };
 
+#if defined(QJS_CODE_CENSUS) && !defined(QJS_STRING_CENSUS)
+#define QJS_STRING_CENSUS
+#endif
+#ifdef QJS_STRING_CENSUS
+static void cen_add(JSRuntime *rt, void *p, int rope);
+static void cen_del(void *p);
+extern uint8_t cen_site;
+static void *cen_native_obj, *cen_native_frame;
+static inline uint8_t cen_site_push(uint8_t x) { uint8_t o = cen_site; cen_site = x; return o; }
+static inline void cen_site_pop(uint8_t *o) { cen_site = *o; }
+#define CEN_SITE(x) __attribute__((cleanup(cen_site_pop))) uint8_t cen_saved_site = cen_site_push(x)
+#else
+#define CEN_SITE(x)
+#endif
+
 static inline void *strv(JSString *p)
 {
     JSStringSlice *slice;
@@ -3382,6 +3397,9 @@ static JSString *js_alloc_string_rt(JSRuntime *rt, int max_len, int is_wide_char
     str->atom_type = 0;
     str->hash = 0;          /* optional but costless */
     str->hash_next = 0;     /* optional */
+#ifdef QJS_STRING_CENSUS
+    cen_add(rt, str, 0);
+#endif
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     list_add_tail(&str->link, &rt->string_list);
 #endif
@@ -3417,6 +3435,9 @@ static inline void js_free_string0(JSRuntime *rt, JSString *str)
     } else {
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
         list_del(&str->link);
+#endif
+#ifdef QJS_STRING_CENSUS
+        cen_del(str);
 #endif
         switch (str->kind) {
         case JS_STRING_KIND_SLICE:
@@ -3579,6 +3600,9 @@ void JS_FreeRuntime(JSRuntime *rt)
         if (!atom_is_free(p)) {
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
             list_del(&p->link);
+#endif
+#ifdef QJS_STRING_CENSUS
+            cen_del(p);
 #endif
             js_free_rt(rt, p);
         }
@@ -4353,6 +4377,9 @@ static JSAtom __JS_NewAtomHashed(JSRuntime *rt, JSString *str, int atom_type,
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
             list_add_tail(&p->link, &rt->string_list);
 #endif
+#ifdef QJS_STRING_CENSUS
+            cen_add(rt, p, 0);
+#endif
             new_array[0] = p;
             rt->atom_count++;
             start = 1;
@@ -4387,6 +4414,9 @@ static JSAtom __JS_NewAtomHashed(JSRuntime *rt, JSString *str, int atom_type,
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
             list_add_tail(&p->link, &rt->string_list);
 #endif
+#ifdef QJS_STRING_CENSUS
+            cen_add(rt, p, 0);
+#endif
             memcpy(str8(p), str8(str), (str->len << str->is_wide_char) +
                    1 - str->is_wide_char);
             js_free_string(rt, str);
@@ -4401,6 +4431,9 @@ static JSAtom __JS_NewAtomHashed(JSRuntime *rt, JSString *str, int atom_type,
         p->kind = JS_STRING_KIND_NORMAL;
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
         list_add_tail(&p->link, &rt->string_list);
+#endif
+#ifdef QJS_STRING_CENSUS
+        cen_add(rt, p, 0);
 #endif
     }
 
@@ -4544,6 +4577,9 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     list_del(&p->link);
 #endif
+#ifdef QJS_STRING_CENSUS
+    cen_del(p);
+#endif
     switch (p->kind) {
     case JS_STRING_KIND_SLICE:
         js_free_string(rt, ((JSStringSlice *)&p[1])->parent);
@@ -4585,6 +4621,7 @@ static JSAtom JS_NewAtomStr(JSContext *ctx, JSString *p)
 /* `str` may be pure ASCII or UTF-8 encoded */
 JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
 {
+    CEN_SITE(9);
     JSValue val;
 
     if (len == 0 || !is_digit(*str)) {
@@ -5167,6 +5204,7 @@ static JSValue js_new_string_char(JSContext *ctx, uint16_t c)
 
 static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
 {
+    CEN_SITE(8);
     JSStringSlice *slice;
     JSString *q;
     int len;
@@ -5250,6 +5288,9 @@ static int string_buffer_init2(JSContext *ctx, StringBuffer *s, int size,
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     /* the StringBuffer may reallocate the JSString, only link it at the end */
     list_del(&s->str->link);
+#endif
+#ifdef QJS_STRING_CENSUS
+    cen_del(s->str);
 #endif
     return 0;
 }
@@ -5586,6 +5627,9 @@ static JSValue string_buffer_end(StringBuffer *s)
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     list_add_tail(&str->link, &s->ctx->rt->string_list);
 #endif
+#ifdef QJS_STRING_CENSUS
+    cen_add(s->ctx->rt, str, 0);
+#endif
     str->is_wide_char = s->is_wide_char;
     str->len = s->len;
     s->str = NULL;
@@ -5595,6 +5639,7 @@ static JSValue string_buffer_end(StringBuffer *s)
 /* create a string from a UTF-8 buffer */
 JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
 {
+    CEN_SITE(1);
     JSString *str;
     size_t len;
     int kind;
@@ -5637,6 +5682,7 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
 
 JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
 {
+    CEN_SITE(1);
     JSString *str;
 
     if (unlikely(!len))
@@ -6119,6 +6165,9 @@ static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
     r->depth = depth + 1;
     r->left = op1;
     r->right = op2;
+#ifdef QJS_STRING_CENSUS
+    cen_add(ctx->rt, r, 1);
+#endif
     res = JS_MKPTR(JS_TAG_STRING_ROPE, r);
     if (r->depth > JS_STRING_ROPE_MAX_DEPTH) {
         JSValue res2;
@@ -6255,6 +6304,7 @@ static JSValue js_rebalance_string_rope(JSContext *ctx, JSValueConst rope)
    it won't need to be linearized again. */
 static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
 {
+    CEN_SITE(3);
     StringBuffer b_s, *b = &b_s;
     JSStringRope *r;
     JSValue ret;
@@ -6349,6 +6399,7 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
    JS_EXCEPTION are accepted and return JS_EXCEPTION.  */
 static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
 {
+    CEN_SITE(2);
     JSString *p1, *p2;
 
     if (unlikely(!tag_is_string(JS_VALUE_GET_TAG(op1)))) {
@@ -8015,6 +8066,9 @@ static void js_free_value_rt(JSRuntime *rt, JSValue v)
             JSStringRope *p = JS_VALUE_GET_STRING_ROPE(v);
             JS_FreeValueRT(rt, p->left);
             JS_FreeValueRT(rt, p->right);
+#ifdef QJS_STRING_CENSUS
+            cen_del(p);
+#endif
             js_free_rt(rt, p);
         }
         break;
@@ -15441,6 +15495,7 @@ static JSValue js_bigint_to_string(JSContext *ctx, JSValueConst val)
 static JSValue js_dtoa2(JSContext *ctx,
                         double d, int radix, int n_digits, int flags)
 {
+    CEN_SITE(4);
     char static_buf[128], *buf, *tmp_buf;
     int len, len_max;
     JSValue res;
@@ -15477,8 +15532,11 @@ static JSValue JS_ToStringInternal(JSContext *ctx, JSValueConst val,
     case JS_TAG_STRING_ROPE:
         return js_linearize_string_rope(ctx, val);
     case JS_TAG_INT:
-        len = i32toa(buf, JS_VALUE_GET_INT(val));
-        return js_new_string8_len(ctx, buf, len);
+        {
+            CEN_SITE(4);
+            len = i32toa(buf, JS_VALUE_GET_INT(val));
+            return js_new_string8_len(ctx, buf, len);
+        }
     case JS_TAG_BOOL:
         return JS_AtomToString(ctx, JS_VALUE_GET_BOOL(val) ?
                           JS_ATOM_true : JS_ATOM_false);
@@ -18996,6 +19054,18 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(caller_ctx);
         }
+#ifdef QJS_STRING_CENSUS
+        {
+            void *so = cen_native_obj, *sf0 = cen_native_frame;
+            JSValue r;
+            cen_native_obj = p;
+            cen_native_frame = rt->current_stack_frame;
+            r = call_func(caller_ctx, func_obj, this_obj, argc, argv, flags);
+            cen_native_obj = so;
+            cen_native_frame = sf0;
+            return r;
+        }
+#endif
         return call_func(caller_ctx, func_obj, this_obj, argc,
                          argv, flags);
     }
@@ -39514,6 +39584,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
                                  const char *filename, int line, int flags, int scope_idx)
 {
+    CEN_SITE(5);
     JSParseState s1, *s = &s1;
     int err, eval_type;
     JSValue fun_obj, ret_val;
@@ -42929,6 +43000,7 @@ static void bc_reader_free(BCReaderState *s)
 JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                        int flags, JSSABTab *psab_tab)
 {
+    CEN_SITE(6);
     BCReaderState ss, *s = &ss;
     JSValue obj;
 
@@ -42999,6 +43071,7 @@ static uint8_t *js_lazy_read(JSContext *ctx, JSLazyBlob *blob, uint32_t off, uin
 
 static int js_lazy_load(JSContext *caller_ctx, JSFunctionBytecode *b)
 {
+    CEN_SITE(6);
     /* the body's objects and nested functions belong to the function's realm */
     JSContext *ctx = b->realm ? b->realm : caller_ctx;
     JSLazyBlob *blob = b->lazy_blob;
@@ -43047,6 +43120,7 @@ static JSValue js_lazy_source(JSContext *ctx, JSFunctionBytecode *b)
 JSValue JS_ReadObjectLazy(JSContext *ctx, const uint8_t *buf, size_t buf_len,
                           int flags, const JSLazySource *src)
 {
+    CEN_SITE(6);
     return JS_ReadObjectLazy2(ctx, buf, buf_len, flags, src, true);
 }
 
@@ -53806,6 +53880,7 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
 /* 'buf' must be zero terminated i.e. buf[buf_len] = '\0'. */
 JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len, const char *filename)
 {
+    CEN_SITE(7);
     return JS_ParseJSON_internal(ctx, buf, buf_len, filename, NULL);
 }
 
@@ -53918,6 +53993,7 @@ static JSValue internalize_json_property(JSContext *ctx, JSValueConst holder,
 static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
+    CEN_SITE(7);
     JSValue obj;
     const char *str;
     size_t len;
@@ -67505,3 +67581,309 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #undef malloc
 #undef free
 #undef realloc
+
+#ifdef QJS_STRING_CENSUS
+/* String census (measurement only, docs/js/runtime-strings.md): every live JSString and rope
+   with where it was made. The table lives in the C library's own malloc, outside the JS heap
+   and outside the embedder's counting allocator, so the census does not change what it
+   measures. Hooks mirror the JS_DUMP_LEAKS string list. */
+typedef struct CenEntry {
+    void *p;        /* NULL: empty slot */
+    uint32_t seq;   /* allocation sequence number */
+    uint32_t frame; /* index in cen_frames */
+    uint8_t site;
+    uint8_t rope;
+} CenEntry;
+
+typedef struct CenFrame {
+    const void *key;
+    uint8_t kind; /* 0 none, 1 bytecode, 2 native */
+    char *name;
+} CenFrame;
+
+static CenEntry *cen_tab;
+static uint32_t cen_mask, cen_count;
+static uint32_t cen_seq_counter;
+static CenFrame *cen_frames;
+static uint32_t cen_nframes, cen_frames_cap;
+static uint32_t *cen_fh; /* frame hash: index+1, 0 empty */
+static uint32_t cen_fh_mask;
+uint8_t cen_site;
+/* innermost native (non-bytecode) call: its function object and the frame it was called from */
+
+static inline uint32_t cen_hash_ptr(const void *p)
+{
+    uintptr_t v = (uintptr_t)p;
+    v ^= v >> 15;
+    v *= 0x2c1b3c6dU;
+    v ^= v >> 12;
+    return (uint32_t)v;
+}
+
+static void cen_grow(void)
+{
+    uint32_t old_size = cen_tab ? cen_mask + 1 : 0, i, size;
+    CenEntry *old = cen_tab;
+    size = old_size ? old_size * 2 : (1 << 16);
+    cen_tab = calloc(size, sizeof(CenEntry));
+    if (!cen_tab)
+        abort();
+    cen_mask = size - 1;
+    for (i = 0; i < old_size; i++) {
+        if (old[i].p) {
+            uint32_t h = cen_hash_ptr(old[i].p) & cen_mask;
+            while (cen_tab[h].p)
+                h = (h + 1) & cen_mask;
+            cen_tab[h] = old[i];
+        }
+    }
+    free(old);
+}
+
+static void cen_name_of_bytecode(JSRuntime *rt, JSFunctionBytecode *b, char *buf, int size)
+{
+    char a[64], f[96];
+    int line = 0;
+    JSAtom fn = JS_ATOM_NULL;
+    JS_AtomGetStrRT(rt, a, sizeof(a), b->func_name);
+#ifdef QJS_LAZY_FUNCTIONS
+    if (b->rec) {
+        fn = b->rec->filename;
+        line = b->rec->line_num;
+    }
+#else
+    fn = b->filename;
+    line = b->line_num;
+#endif
+    if (fn != JS_ATOM_NULL)
+        JS_AtomGetStrRT(rt, f, sizeof(f), fn);
+    else
+        snprintf(f, sizeof(f), "?");
+    snprintf(buf, size, "%s@%s:%d", a[0] ? a : "<anon>", f, line);
+}
+
+static void cen_name_of_native(JSRuntime *rt, JSObject *p, char *buf, int size)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    snprintf(buf, size, "native class %d", p->class_id);
+    prs = find_own_property(&pr, p, JS_ATOM_name);
+    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+        JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_STRING) {
+        JSString *s = JS_VALUE_GET_STRING(pr->u.value);
+        char t[96];
+        if (s->is_wide_char)
+            utf8_encode_buf16(t, sizeof(t), str16(s), s->len);
+        else
+            utf8_encode_buf8(t, sizeof(t), str8(s), s->len);
+        snprintf(buf, size, "%s", t);
+    }
+}
+
+static uint32_t cen_frame_id(JSRuntime *rt)
+{
+    const void *key;
+    uint8_t kind;
+    uint32_t h, i;
+    JSStackFrame *sf = rt->current_stack_frame;
+    JSFunctionBytecode *b = NULL;
+    JSObject *native = NULL;
+
+    if (cen_native_obj && (void *)sf == cen_native_frame) {
+        native = cen_native_obj;
+    } else if (sf && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (p->class_id == JS_CLASS_BYTECODE_FUNCTION ||
+            p->class_id == JS_CLASS_GENERATOR_FUNCTION ||
+            p->class_id == JS_CLASS_ASYNC_FUNCTION ||
+            p->class_id == JS_CLASS_ASYNC_GENERATOR_FUNCTION)
+            b = p->u.func.function_bytecode;
+        else
+            native = p;
+    }
+    if (b) {
+        key = b;
+        kind = 1;
+    } else if (native) {
+        key = native;
+        kind = 2;
+    } else {
+        key = NULL;
+        kind = 0;
+    }
+    if (!cen_fh) {
+        cen_fh_mask = (1 << 16) - 1;
+        cen_fh = calloc(cen_fh_mask + 1, sizeof(uint32_t));
+    }
+    h = cen_hash_ptr(key) & cen_fh_mask;
+    while ((i = cen_fh[h]) != 0) {
+        if (cen_frames[i - 1].key == key && cen_frames[i - 1].kind == kind)
+            return i - 1;
+        h = (h + 1) & cen_fh_mask;
+    }
+    if (cen_nframes >= cen_frames_cap) {
+        cen_frames_cap = cen_frames_cap ? cen_frames_cap * 2 : 4096;
+        cen_frames = realloc(cen_frames, cen_frames_cap * sizeof(CenFrame));
+    }
+    if (cen_nframes * 2 > cen_fh_mask) {
+        /* rehash */
+        uint32_t j, size = (cen_fh_mask + 1) * 2;
+        free(cen_fh);
+        cen_fh = calloc(size, sizeof(uint32_t));
+        cen_fh_mask = size - 1;
+        for (j = 0; j < cen_nframes; j++) {
+            uint32_t g = cen_hash_ptr(cen_frames[j].key) & cen_fh_mask;
+            while (cen_fh[g])
+                g = (g + 1) & cen_fh_mask;
+            cen_fh[g] = j + 1;
+        }
+        h = cen_hash_ptr(key) & cen_fh_mask;
+        while (cen_fh[h])
+            h = (h + 1) & cen_fh_mask;
+    }
+    {
+        char buf[200];
+        CenFrame *f = &cen_frames[cen_nframes];
+        if (kind == 1)
+            cen_name_of_bytecode(rt, b, buf, sizeof(buf));
+        else if (kind == 2)
+            cen_name_of_native(rt, native, buf, sizeof(buf));
+        else
+            snprintf(buf, sizeof(buf), "<no frame>");
+        f->key = key;
+        f->kind = kind;
+        f->name = strdup(buf);
+        cen_fh[h] = ++cen_nframes;
+        return cen_nframes - 1;
+    }
+}
+
+static void cen_add(JSRuntime *rt, void *p, int rope)
+{
+    uint32_t h;
+    if (!cen_tab || (cen_count + 1) * 2 > cen_mask + 1)
+        cen_grow();
+    h = cen_hash_ptr(p) & cen_mask;
+    while (cen_tab[h].p) {
+        if (cen_tab[h].p == p)
+            break; /* realloc in place or a missed free: replace */
+        h = (h + 1) & cen_mask;
+    }
+    if (!cen_tab[h].p)
+        cen_count++;
+    cen_tab[h].p = p;
+    cen_tab[h].seq = ++cen_seq_counter;
+    cen_tab[h].frame = cen_frame_id(rt);
+    cen_tab[h].site = cen_site;
+    cen_tab[h].rope = rope;
+}
+
+static void cen_del(void *p)
+{
+    uint32_t h, j, k;
+    if (!cen_tab)
+        return;
+    h = cen_hash_ptr(p) & cen_mask;
+    while (cen_tab[h].p && cen_tab[h].p != p)
+        h = (h + 1) & cen_mask;
+    if (!cen_tab[h].p)
+        return;
+    /* backward-shift deletion */
+    cen_tab[h].p = NULL;
+    cen_count--;
+    j = h;
+    for (;;) {
+        j = (j + 1) & cen_mask;
+        if (!cen_tab[j].p)
+            break;
+        k = cen_hash_ptr(cen_tab[j].p) & cen_mask;
+        if ((j > h && (k <= h || k > j)) || (j < h && (k <= h && k > j))) {
+            cen_tab[h] = cen_tab[j];
+            cen_tab[j].p = NULL;
+            h = j;
+        }
+    }
+}
+
+uint32_t JS_StringCensusSeq(void)
+{
+    return cen_seq_counter;
+}
+
+static void cen_w32(FILE *f, uint32_t v)
+{
+    fwrite(&v, 4, 1, f);
+}
+
+/* Writes every live string and rope with its origin to `path`. Returns the count or -1. */
+int JS_StringCensusDump(JSRuntime *rt, const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    uint32_t i, n = 0;
+    if (!f)
+        return -1;
+    fwrite("SCN1", 4, 1, f);
+    cen_w32(f, cen_count);
+    cen_w32(f, cen_seq_counter);
+    for (i = 0; cen_tab && i <= cen_mask; i++) {
+        CenEntry *e = &cen_tab[i];
+        if (!e->p)
+            continue;
+        n++;
+        cen_w32(f, (uint32_t)(uintptr_t)e->p);
+        cen_w32(f, e->seq);
+        cen_w32(f, e->frame);
+        fputc(e->site, f);
+        fputc(e->rope, f);
+        cen_w32(f, (uint32_t)js_malloc_usable_size_rt(rt, e->p));
+        if (e->rope) {
+            JSStringRope *r = e->p;
+            cen_w32(f, r->len);
+            fputc(r->is_wide_char, f);
+            fputc(r->depth, f);
+            cen_w32(f, JS_REF_COUNT(r));
+            /* children: tag and pointer */
+            cen_w32(f, JS_VALUE_GET_TAG(r->left));
+            cen_w32(f, (uint32_t)(uintptr_t)JS_VALUE_GET_PTR(r->left));
+            cen_w32(f, JS_VALUE_GET_TAG(r->right));
+            cen_w32(f, (uint32_t)(uintptr_t)JS_VALUE_GET_PTR(r->right));
+        } else {
+            JSString *s = e->p;
+            uint32_t bytes = s->len << s->is_wide_char;
+            cen_w32(f, s->len);
+            fputc(s->is_wide_char, f);
+            fputc(s->kind | (s->atom_type << 4), f);
+            cen_w32(f, JS_REF_COUNT(s));
+            if (s->kind == JS_STRING_KIND_SLICE) {
+                JSStringSlice *sl = (void *)&s[1];
+                cen_w32(f, (uint32_t)(uintptr_t)sl->parent);
+                cen_w32(f, sl->start);
+            } else if (s->kind == JS_STRING_KIND_INDIRECT) {
+                void *ext = *(void **)&s[1];
+                cen_w32(f, (uint32_t)(uintptr_t)ext);
+                cen_w32(f, (uint32_t)js_malloc_usable_size_rt(rt, ext));
+                bytes = 0; /* regexp bytecode: not text */
+            } else {
+                cen_w32(f, 0);
+                cen_w32(f, 0);
+            }
+            cen_w32(f, bytes);
+            if (bytes)
+                fwrite(strv(s), 1, bytes, f);
+        }
+    }
+    /* frames */
+    cen_w32(f, cen_nframes);
+    for (i = 0; i < cen_nframes; i++) {
+        uint32_t l = strlen(cen_frames[i].name);
+        fputc(cen_frames[i].kind, f);
+        cen_w32(f, l);
+        fwrite(cen_frames[i].name, 1, l, f);
+    }
+    /* atoms: index -> string pointer, so atom references can be counted */
+    cen_w32(f, rt->atom_size);
+    cen_w32(f, rt->atom_count);
+    fclose(f);
+    return n;
+}
+#endif /* QJS_STRING_CENSUS */
