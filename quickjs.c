@@ -7156,6 +7156,9 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     }
     JS_REF_COUNT(p) = 1;
     add_gc_object(ctx->rt, &p->header, JS_GC_OBJ_TYPE_JS_OBJECT);
+#ifdef QJS_STRING_CENSUS
+    cen_add(ctx->rt, p, 2);
+#endif
     if (props) {
         for(i = 0; i < sh->prop_count; i++)
             p->prop[i] = props[i];
@@ -7967,6 +7970,9 @@ static void free_object(JSRuntime *rt, JSObject *p)
 
     p->free_mark = 1; /* used to tell the object is invalid when
                          freeing cycles */
+#ifdef QJS_STRING_CENSUS
+    cen_del(p);
+#endif
     /* free all the fields */
     sh = p->shape;
     pr = get_shape_prop(sh);
@@ -67670,7 +67676,7 @@ static void cen_grow(void)
 
 static void cen_name_of_bytecode(JSRuntime *rt, JSFunctionBytecode *b, char *buf, int size)
 {
-    char a[64], f[96];
+    char a[64], f[256];
     int line = 0;
     JSAtom fn = JS_ATOM_NULL;
     JS_AtomGetStrRT(rt, a, sizeof(a), b->func_name);
@@ -67687,7 +67693,11 @@ static void cen_name_of_bytecode(JSRuntime *rt, JSFunctionBytecode *b, char *buf
         JS_AtomGetStrRT(rt, f, sizeof(f), fn);
     else
         snprintf(f, sizeof(f), "?");
-    snprintf(buf, size, "%s@%s:%d", a[0] ? a : "<anon>", f, line);
+    {
+        /* the file's base name, so the line survives the buffer */
+        const char *base = strrchr(f, '/');
+        snprintf(buf, size, "%s@%s:%d", a[0] ? a : "<anon>", base ? base + 1 : f, line);
+    }
 }
 
 static void cen_name_of_native(JSRuntime *rt, JSObject *p, char *buf, int size)
@@ -67708,11 +67718,13 @@ static void cen_name_of_native(JSRuntime *rt, JSObject *p, char *buf, int size)
     }
 }
 
+static uint32_t cen_frame_of_key(JSRuntime *rt, const void *key, uint8_t kind,
+                                 JSFunctionBytecode *b, JSObject *native);
+
 static uint32_t cen_frame_id(JSRuntime *rt)
 {
     const void *key;
     uint8_t kind;
-    uint32_t h, i;
     JSStackFrame *sf = rt->current_stack_frame;
     JSFunctionBytecode *b = NULL;
     JSObject *native = NULL;
@@ -67739,6 +67751,13 @@ static uint32_t cen_frame_id(JSRuntime *rt)
         key = NULL;
         kind = 0;
     }
+    return cen_frame_of_key(rt, key, kind, b, native);
+}
+
+static uint32_t cen_frame_of_key(JSRuntime *rt, const void *key, uint8_t kind,
+                                 JSFunctionBytecode *b, JSObject *native)
+{
+    uint32_t h, i;
     if (!cen_fh) {
         cen_fh_mask = (1 << 16) - 1;
         cen_fh = calloc(cen_fh_mask + 1, sizeof(uint32_t));
@@ -67855,7 +67874,7 @@ int JS_StringCensusDump(JSRuntime *rt, const char *path)
     cen_w32(f, cen_seq_counter);
     for (i = 0; cen_tab && i <= cen_mask; i++) {
         CenEntry *e = &cen_tab[i];
-        if (!e->p)
+        if (!e->p || e->rope == 2)
             continue;
         n++;
         cen_w32(f, (uint32_t)(uintptr_t)e->p);
@@ -67914,4 +67933,385 @@ int JS_StringCensusDump(JSRuntime *rt, const char *path)
     fclose(f);
     return n;
 }
+
+/* Object census (measurement only, docs/js/runtime-objects.md): every live GC object, with
+   its class, shape, property array, attached blocks, references to it and where it was made.
+   Objects share the string census's pointer table (kind 2) and frames. Text output. */
+
+typedef struct OcIdx {
+    const void *p;
+    uint32_t i;
+} OcIdx;
+
+static OcIdx *oc_ix;
+static uint32_t oc_ix_mask;
+
+static void oc_ix_put(const void *p, uint32_t i)
+{
+    uint32_t h = cen_hash_ptr(p) & oc_ix_mask;
+    while (oc_ix[h].p)
+        h = (h + 1) & oc_ix_mask;
+    oc_ix[h].p = p;
+    oc_ix[h].i = i;
+}
+
+static int64_t oc_ix_get(const void *p)
+{
+    uint32_t h;
+    if (!p)
+        return -1;
+    h = cen_hash_ptr(p) & oc_ix_mask;
+    while (oc_ix[h].p) {
+        if (oc_ix[h].p == p)
+            return oc_ix[h].i;
+        h = (h + 1) & oc_ix_mask;
+    }
+    return -1;
+}
+
+static CenEntry *cen_find(const void *p)
+{
+    uint32_t h;
+    if (!cen_tab)
+        return NULL;
+    h = cen_hash_ptr(p) & cen_mask;
+    while (cen_tab[h].p) {
+        if (cen_tab[h].p == p)
+            return &cen_tab[h];
+        h = (h + 1) & cen_mask;
+    }
+    return NULL;
+}
+
+typedef struct OcIn {
+    uint32_t prop, arr, var, shape, map, bound, other_known;
+} OcIn;
+
+static void oc_ref(OcIn *in, JSValueConst v, int what)
+{
+    int64_t i;
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return;
+    i = oc_ix_get(JS_VALUE_GET_OBJ(v));
+    if (i < 0)
+        return;
+    switch (what) {
+    case 0: in[i].prop++; break;
+    case 1: in[i].arr++; break;
+    case 2: in[i].var++; break;
+    case 3: in[i].shape++; break;
+    case 4: in[i].map++; break;
+    case 5: in[i].bound++; break;
+    default: in[i].other_known++; break;
+    }
+}
+
+static size_t oc_us(JSRuntime *rt, const void *p)
+{
+    return p ? js_malloc_usable_size_rt(rt, p) : 0;
+}
+
+static bool oc_is_func_class(int c)
+{
+    return c == JS_CLASS_BYTECODE_FUNCTION || c == JS_CLASS_GENERATOR_FUNCTION ||
+        c == JS_CLASS_ASYNC_FUNCTION || c == JS_CLASS_ASYNC_GENERATOR_FUNCTION;
+}
+
+/* Writes the census to `path` as text. Returns the number of objects or -1. */
+int JS_ObjectCensusDump(JSRuntime *rt, const char *path)
+{
+    struct list_head *el;
+    uint32_t n_obj = 0, n_sh = 0, i, k;
+    JSObject **objs;
+    JSShape **shs;
+    OcIn *in;
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT)
+            n_obj++;
+        else if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_SHAPE)
+            n_sh++;
+    }
+    objs = malloc(sizeof(*objs) * (n_obj + 1));
+    shs = malloc(sizeof(*shs) * (n_sh + 1));
+    in = calloc(n_obj + 1, sizeof(*in));
+    for (oc_ix_mask = 1; oc_ix_mask < 2 * (n_obj + n_sh) + 2; oc_ix_mask <<= 1)
+        ;
+    oc_ix = calloc(oc_ix_mask, sizeof(*oc_ix));
+    oc_ix_mask--;
+    n_obj = n_sh = 0;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+            objs[n_obj] = (JSObject *)gp;
+            oc_ix_put(gp, n_obj);
+            n_obj++;
+        } else if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_SHAPE) {
+            shs[n_sh++] = (JSShape *)gp;
+        }
+    }
+    /* references between objects */
+    for (i = 0; i < n_obj; i++) {
+        JSObject *p = objs[i];
+        JSShape *sh = p->shape;
+        JSShapeProperty *prs = get_shape_prop(sh);
+        for (k = 0; k < sh->prop_count; k++, prs++) {
+            JSProperty *pr = &p->prop[k];
+            if (prs->atom == JS_ATOM_NULL)
+                continue;
+            switch (prs->flags & JS_PROP_TMASK) {
+            case JS_PROP_NORMAL:
+                oc_ref(in, pr->u.value, 0);
+                break;
+            case JS_PROP_GETSET:
+                if (pr->u.getset.getter)
+                    oc_ref(in, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.getter), 0);
+                if (pr->u.getset.setter)
+                    oc_ref(in, JS_MKPTR(JS_TAG_OBJECT, pr->u.getset.setter), 0);
+                break;
+            default:
+                break;
+            }
+        }
+        if (p->fast_array && (p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_ARGUMENTS)) {
+            for (k = 0; k < p->u.array.count; k++)
+                oc_ref(in, p->u.array.u.values[k], 1);
+        }
+        if (p->class_id == JS_CLASS_BOUND_FUNCTION && p->u.bound_function) {
+            JSBoundFunction *bf = p->u.bound_function;
+            oc_ref(in, bf->func_obj, 5);
+            oc_ref(in, bf->this_val, 5);
+            for (k = 0; k < bf->argc; k++)
+                oc_ref(in, bf->argv[k], 5);
+        }
+        if ((p->class_id == JS_CLASS_MAP || p->class_id == JS_CLASS_SET ||
+             p->class_id == JS_CLASS_WEAKMAP || p->class_id == JS_CLASS_WEAKSET) && p->u.map_state) {
+            struct list_head *el1;
+            JSMapState *s = p->u.map_state;
+            list_for_each(el1, &s->records) {
+                JSMapRecord *mr = list_entry(el1, JSMapRecord, link);
+                if (mr->empty)
+                    continue;
+                oc_ref(in, mr->key, 4);
+                oc_ref(in, mr->value, 4);
+            }
+        }
+        if (oc_is_func_class(p->class_id) && p->u.func.home_object)
+            oc_ref(in, JS_MKPTR(JS_TAG_OBJECT, p->u.func.home_object), 6);
+        if (p->class_id == JS_CLASS_ERROR || p->class_id == JS_CLASS_NUMBER ||
+            p->class_id == JS_CLASS_STRING || p->class_id == JS_CLASS_BOOLEAN ||
+            p->class_id == JS_CLASS_SYMBOL || p->class_id == JS_CLASS_DATE ||
+            p->class_id == JS_CLASS_BIG_INT)
+            oc_ref(in, p->u.object_data, 6);
+    }
+    for (i = 0; i < n_sh; i++)
+        if (shs[i]->proto)
+            oc_ref(in, JS_MKPTR(JS_TAG_OBJECT, shs[i]->proto), 3);
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_VAR_REF) {
+            JSVarRef *vr = (JSVarRef *)gp;
+            if (vr->is_detached)
+                oc_ref(in, vr->value, 2);
+        }
+    }
+
+    fprintf(f, "OCN1 objects %u shapes %u sizeof_object %u sizeof_shape %u sizeof_var_ref %u\n",
+            n_obj, n_sh, (unsigned)sizeof(JSObject), (unsigned)sizeof(JSShape),
+            (unsigned)sizeof(JSVarRef));
+    /* classes */
+    for (i = 0; i < rt->class_count; i++) {
+        char buf[64];
+        if (rt->class_array[i].class_id == 0)
+            continue;
+        JS_AtomGetStrRT(rt, buf, sizeof(buf), rt->class_array[i].class_name);
+        fprintf(f, "C %u %s\n", i, buf);
+    }
+    /* shapes: S ptr block hash_size prop_size prop_count deleted hashed rc proto first_atoms */
+    for (i = 0; i < n_sh; i++) {
+        JSShape *sh = shs[i];
+        JSShapeProperty *prs = get_shape_prop(sh);
+        char a[48];
+        fprintf(f, "S %x %u %u %u %u %u %u %d %x", (unsigned)(uintptr_t)sh,
+                (unsigned)oc_us(rt, get_alloc_from_shape(sh)), sh->prop_hash_mask + 1,
+                sh->prop_size, sh->prop_count, sh->deleted_prop_count, sh->is_hashed,
+                JS_REF_COUNT(sh), (unsigned)(uintptr_t)sh->proto);
+        for (k = 0; k < sh->prop_count && k < 4; k++) {
+            if (prs[k].atom == JS_ATOM_NULL)
+                continue;
+            JS_AtomGetStrRT(rt, a, sizeof(a), prs[k].atom);
+            for (char *c = a; *c; c++)
+                if (*c == ' ' || *c == '\n' || *c == '\t' || *c == ',')
+                    *c = '_';
+            fprintf(f, "%c%s", k ? ',' : ' ', a[0] ? a : "_");
+        }
+        fputc('\n', f);
+    }
+    /* objects: O ptr class flags rc shape prop_block nvals(obj,str,num,prim,acc,other)
+       arr_cap arr_count arr_block extra_block extra_n fn_frame weak frame site seq
+       in(prop,arr,var,shape,map,bound,other) */
+    for (i = 0; i < n_obj; i++) {
+        JSObject *p = objs[i];
+        JSShape *sh = p->shape;
+        JSShapeProperty *prs = get_shape_prop(sh);
+        uint32_t nv[6] = { 0 }, arr_cap = 0, arr_count = 0, extra_n = 0;
+        size_t arr_block = 0, extra_block = 0;
+        int64_t fn_frame = -1;
+        CenEntry *e = cen_find(p);
+        int flags = p->is_prototype | (p->fast_array << 1) | (p->extensible << 2) |
+            (p->is_exotic << 3) | (p->is_constructor << 4);
+        for (k = 0; k < sh->prop_count; k++, prs++) {
+            JSProperty *pr = &p->prop[k];
+            if (prs->atom == JS_ATOM_NULL)
+                continue;
+            switch (prs->flags & JS_PROP_TMASK) {
+            case JS_PROP_NORMAL:
+                switch (JS_VALUE_GET_NORM_TAG(pr->u.value)) {
+                case JS_TAG_OBJECT: nv[0]++; break;
+                case JS_TAG_STRING: case JS_TAG_STRING_ROPE: nv[1]++; break;
+                case JS_TAG_INT: case JS_TAG_FLOAT64: nv[2]++; break;
+                case JS_TAG_UNDEFINED: case JS_TAG_NULL: case JS_TAG_BOOL: nv[3]++; break;
+                default: nv[5]++; break;
+                }
+                break;
+            case JS_PROP_GETSET:
+                nv[4]++;
+                break;
+            default:
+                nv[5]++;
+                break;
+            }
+        }
+        switch (p->class_id) {
+        case JS_CLASS_ARRAY:
+        case JS_CLASS_ARGUMENTS:
+            if (p->fast_array) {
+                arr_cap = p->class_id == JS_CLASS_ARRAY ? p->u.array.u1.size : p->u.array.count;
+                arr_count = p->u.array.count;
+                arr_block = oc_us(rt, p->u.array.u.values);
+            }
+            break;
+        case JS_CLASS_BOUND_FUNCTION:
+            if (p->u.bound_function) {
+                extra_block = oc_us(rt, p->u.bound_function);
+                extra_n = p->u.bound_function->argc;
+            }
+            break;
+        case JS_CLASS_C_FUNCTION_DATA:
+            if (p->u.c_function_data_record) {
+                extra_block = oc_us(rt, p->u.c_function_data_record);
+                extra_n = p->u.c_function_data_record->data_len;
+            }
+            break;
+        case JS_CLASS_C_CLOSURE:
+            extra_block = oc_us(rt, p->u.c_closure_record);
+            break;
+        case JS_CLASS_MAP:
+        case JS_CLASS_SET:
+        case JS_CLASS_WEAKMAP:
+        case JS_CLASS_WEAKSET:
+            if (p->u.map_state) {
+                struct list_head *el1;
+                JSMapState *s = p->u.map_state;
+                extra_block = oc_us(rt, s) + oc_us(rt, s->hash_table);
+                list_for_each(el1, &s->records) {
+                    JSMapRecord *mr = list_entry(el1, JSMapRecord, link);
+                    extra_block += oc_us(rt, mr);
+                    extra_n++;
+                }
+            }
+            break;
+        case JS_CLASS_PROMISE:
+            extra_block = oc_us(rt, p->u.promise_data);
+            break;
+        case JS_CLASS_REGEXP:
+            break;
+        case JS_CLASS_ARRAY_BUFFER:
+        case JS_CLASS_SHARED_ARRAY_BUFFER:
+            if (p->u.array_buffer) {
+                extra_block = oc_us(rt, p->u.array_buffer);
+                extra_n = p->u.array_buffer->byte_length;
+            }
+            break;
+        case JS_CLASS_UINT8C_ARRAY:
+        case JS_CLASS_INT8_ARRAY:
+        case JS_CLASS_UINT8_ARRAY:
+        case JS_CLASS_INT16_ARRAY:
+        case JS_CLASS_UINT16_ARRAY:
+        case JS_CLASS_INT32_ARRAY:
+        case JS_CLASS_UINT32_ARRAY:
+        case JS_CLASS_BIG_INT64_ARRAY:
+        case JS_CLASS_BIG_UINT64_ARRAY:
+        case JS_CLASS_FLOAT16_ARRAY:
+        case JS_CLASS_FLOAT32_ARRAY:
+        case JS_CLASS_FLOAT64_ARRAY:
+        case JS_CLASS_DATAVIEW:
+            extra_block = oc_us(rt, p->u.typed_array);
+            break;
+        default:
+            if (oc_is_func_class(p->class_id)) {
+                JSFunctionBytecode *b = p->u.func.function_bytecode;
+                if (b) {
+                    extra_n = b->closure_var_count;
+                    extra_block = oc_us(rt, p->u.func.var_refs);
+                    fn_frame = cen_frame_of_key(rt, b, 1, b, NULL);
+                }
+            } else if (p->class_id < JS_CLASS_INIT_COUNT && p->class_id != JS_CLASS_OBJECT &&
+                       p->class_id != JS_CLASS_C_FUNCTION && p->class_id != JS_CLASS_ERROR &&
+                       p->class_id != JS_CLASS_NUMBER && p->class_id != JS_CLASS_STRING &&
+                       p->class_id != JS_CLASS_BOOLEAN && p->class_id != JS_CLASS_SYMBOL &&
+                       p->class_id != JS_CLASS_DATE && p->class_id != JS_CLASS_BIG_INT &&
+                       p->class_id != JS_CLASS_MAPPED_ARGUMENTS && p->class_id != JS_CLASS_PROXY &&
+                       p->u.opaque) {
+                extra_block = oc_us(rt, p->u.opaque);
+            }
+            break;
+        }
+        fprintf(f, "O %x %u %d %d %x %u %u,%u,%u,%u,%u,%u %u %u %u %u %u %lld %d %d %d %u %u,%u,%u,%u,%u,%u,%u\n",
+                (unsigned)(uintptr_t)p, p->class_id, flags, JS_REF_COUNT(p),
+                (unsigned)(uintptr_t)sh, (unsigned)oc_us(rt, p->prop),
+                nv[0], nv[1], nv[2], nv[3], nv[4], nv[5],
+                arr_cap, arr_count, (unsigned)arr_block, (unsigned)extra_block, extra_n,
+                (long long)fn_frame, p->first_weak_ref != NULL,
+                e ? (int)e->frame : -1, e ? e->site : 255, e ? e->seq : 0,
+                in[i].prop, in[i].arr, in[i].var, in[i].shape, in[i].map, in[i].bound,
+                in[i].other_known);
+    }
+    /* other GC objects: G type ptr block rc extra */
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+        int t = JS_GC_TYPE(gp);
+        size_t extra = 0;
+        int detail = 0;
+        if (t == JS_GC_OBJ_TYPE_JS_OBJECT || t == JS_GC_OBJ_TYPE_SHAPE ||
+            t == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
+            continue;
+        if (t == JS_GC_OBJ_TYPE_VAR_REF) {
+            JSVarRef *vr = (JSVarRef *)gp;
+            detail = vr->is_detached | (vr->is_coro << 1) |
+                (vr->is_detached && JS_VALUE_GET_TAG(vr->value) == JS_TAG_OBJECT ? 4 : 0);
+        } else if (t == JS_GC_OBJ_TYPE_ASYNC_FUNCTION) {
+            JSAsyncFunctionData *s = (JSAsyncFunctionData *)gp;
+            if (s->is_active)
+                extra = oc_us(rt, s->func_state.frame.arg_buf);
+            detail = s->is_active;
+        }
+        fprintf(f, "G %d %x %u %d %u %d\n", t, (unsigned)(uintptr_t)gp,
+                (unsigned)oc_us(rt, gp), JS_REF_COUNT(gp), (unsigned)extra, detail);
+    }
+    /* frames */
+    for (i = 0; i < cen_nframes; i++)
+        fprintf(f, "F %u %u %s\n", i, cen_frames[i].kind, cen_frames[i].name);
+    fclose(f);
+    free(objs);
+    free(shs);
+    free(in);
+    free(oc_ix);
+    oc_ix = NULL;
+    return n_obj;
+}
+
 #endif /* QJS_STRING_CENSUS */
