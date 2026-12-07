@@ -1367,6 +1367,14 @@ struct JSShape {
     uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
 };
 
+#if defined(JS_NAN_BOXING) && JS_NAN_BOXING
+typedef struct JSObjectData {
+    uint32_t w[sizeof(JSValue) / 4];
+} JSObjectData;
+#else
+typedef JSValue JSObjectData;
+#endif
+
 struct JSObject {
 #ifndef QJS_COMPACT_ARENA
     /* ref_count/gc_obj_type/mark live in the allocator block header; the object
@@ -1468,10 +1476,30 @@ struct JSObject {
             uint32_t count; /* <= 2^31-1. 0 for a detached typed array */
         } array;    /* 12/20 bytes */
         JSRegExp regexp;    /* JS_CLASS_REGEXP: 8/16 bytes */
-        JSValue object_data;    /* for JS_SetObjectData(): 8/16/16 bytes */
+        /* for JS_SetObjectData(), through js_object_data(): 8/16 bytes. With 32-bit NaN
+           boxing the value is stored as two 32-bit words, so the union keeps 4-byte alignment
+           and the object 40 bytes (48 when the union is aligned to the 8-byte JSValue). */
+        JSObjectData object_data_;
     } u;
-    /* byte sizes: 40/48/72 */
+    /* byte sizes: 40/40/72 */
 };
+
+#if defined(QJS_COMPACT_ARENA) && defined(JS_NAN_BOXING) && JS_NAN_BOXING &&     UINTPTR_MAX == 0xffffffffu
+/* 32-bit: 16-byte header, shape, prop, first_weak_ref, then a 12-byte union */
+static_assert(sizeof(JSObject) == 40, "JSObject is 40 bytes on 32-bit targets");
+#endif
+
+static inline JSValue js_object_data(const JSObject *p)
+{
+    JSValue v;
+    memcpy(&v, &p->u.object_data_, sizeof(v));
+    return v;
+}
+
+static inline void js_object_data_set(JSObject *p, JSValue v)
+{
+    memcpy(&p->u.object_data_, &v, sizeof(v));
+}
 
 typedef struct JSCallSiteData {
     JSValue filename;
@@ -7090,7 +7118,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     case JS_CLASS_SYMBOL:
     case JS_CLASS_DATE:
     case JS_CLASS_BIG_INT:
-        p->u.object_data = JS_UNDEFINED;
+        js_object_data_set(p, JS_UNDEFINED);
         goto set_exotic;
     case JS_CLASS_REGEXP:
         p->u.regexp.pattern = NULL;
@@ -7167,8 +7195,8 @@ static int JS_SetObjectData(JSContext *ctx, JSValueConst obj, JSValue val)
         case JS_CLASS_SYMBOL:
         case JS_CLASS_DATE:
         case JS_CLASS_BIG_INT:
-            JS_FreeValue(ctx, p->u.object_data);
-            p->u.object_data = val; /* for JS_CLASS_STRING, 'val' must
+            JS_FreeValue(ctx, js_object_data(p));
+            js_object_data_set(p, val); /* for JS_CLASS_STRING, 'val' must
                                        be JS_TAG_STRING (and not a rope) */
             return 0;
         }
@@ -7783,15 +7811,15 @@ static void js_array_mark(JSRuntime *rt, JSValueConst val,
 static void js_object_data_finalizer(JSRuntime *rt, JSValueConst val)
 {
     JSObject *p = JS_VALUE_GET_OBJ(val);
-    JS_FreeValueRT(rt, p->u.object_data);
-    p->u.object_data = JS_UNDEFINED;
+    JS_FreeValueRT(rt, js_object_data(p));
+    js_object_data_set(p, JS_UNDEFINED);
 }
 
 static void js_object_data_mark(JSRuntime *rt, JSValueConst val,
                                 JS_MarkFunc *mark_func)
 {
     JSObject *p = JS_VALUE_GET_OBJ(val);
-    JS_MarkValue(rt, p->u.object_data, mark_func);
+    JS_MarkValue(rt, js_object_data(p), mark_func);
 }
 
 static void js_c_function_finalizer(JSRuntime *rt, JSValueConst val)
@@ -8568,7 +8596,7 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         case JS_CLASS_SYMBOL:            /* u.object_data */
         case JS_CLASS_DATE:              /* u.object_data */
         case JS_CLASS_BIG_INT:           /* u.object_data */
-            compute_value_size(p->u.object_data, hp);
+            compute_value_size(js_object_data(p), hp);
             break;
         case JS_CLASS_C_FUNCTION:        /* u.cfunc */
             s->c_func_count++;
@@ -9042,7 +9070,7 @@ static bool can_store_error_stack(JSValueConst obj)
     p = JS_VALUE_GET_OBJ(obj);
     if (p->class_id != JS_CLASS_ERROR)
         return false;
-    if (!JS_IsUndefined(p->u.object_data))
+    if (!JS_IsUndefined(js_object_data(p)))
         return false;
     if (find_own_property1(p, JS_ATOM_stack))
         return false;
@@ -9251,8 +9279,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     } else if (can_store_error_stack(error_obj)) {
         /* genuine Error instance: store as the [[ErrorData]] stack value */
         p = JS_VALUE_GET_OBJ(error_obj);
-        JS_FreeValue(ctx, p->u.object_data);
-        p->u.object_data = stack;
+        JS_FreeValue(ctx, js_object_data(p));
+        js_object_data_set(p, stack);
     } else if (can_add_backtrace(error_obj)) {
         /* DOMException and the like keep an own "stack" data property */
         JS_DefinePropertyValue(ctx, error_obj, JS_ATOM_stack, stack,
@@ -10344,8 +10372,8 @@ static uint32_t js_string_obj_get_length(JSContext *ctx, JSValueConst obj)
 
     /* This is a class exotic method: obj class_id is JS_CLASS_STRING */
     p = JS_VALUE_GET_OBJ(obj);
-    if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_STRING) {
-        p1 = JS_VALUE_GET_STRING(p->u.object_data);
+    if (JS_VALUE_GET_TAG(js_object_data(p)) == JS_TAG_STRING) {
+        p1 = JS_VALUE_GET_STRING(js_object_data(p));
         len = p1->len;
     }
     return len;
@@ -40981,14 +41009,14 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
                 break;
             case JS_CLASS_DATE:
                 bc_put_u8(s, BC_TAG_DATE);
-                ret = JS_WriteObjectRec(s, p->u.object_data);
+                ret = JS_WriteObjectRec(s, js_object_data(p));
                 break;
             case JS_CLASS_NUMBER:
             case JS_CLASS_STRING:
             case JS_CLASS_BOOLEAN:
             case JS_CLASS_BIG_INT:
                 bc_put_u8(s, BC_TAG_OBJECT_VALUE);
-                ret = JS_WriteObjectRec(s, p->u.object_data);
+                ret = JS_WriteObjectRec(s, js_object_data(p));
                 break;
             case JS_CLASS_MAP:
                 bc_put_u8(s, BC_TAG_MAP);
@@ -45476,7 +45504,7 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
     p = JS_VALUE_GET_OBJ(this_val);
     if (p->class_id != JS_CLASS_ERROR)
         return JS_UNDEFINED;
-    return js_dup(p->u.object_data);
+    return js_dup(js_object_data(p));
 }
 
 static JSValue js_error_set_stack(JSContext *ctx, JSValueConst this_val,
@@ -49174,8 +49202,8 @@ static JSValue js_thisNumberValue(JSContext *ctx, JSValueConst this_val)
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (p->class_id == JS_CLASS_NUMBER) {
-            if (JS_IsNumber(p->u.object_data))
-                return js_dup(p->u.object_data);
+            if (JS_IsNumber(js_object_data(p)))
+                return js_dup(js_object_data(p));
         }
     }
     return JS_ThrowTypeError(ctx, "not a number");
@@ -49386,8 +49414,8 @@ static JSValue js_thisBooleanValue(JSContext *ctx, JSValueConst this_val)
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (p->class_id == JS_CLASS_BOOLEAN) {
-            if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_BOOL)
-                return p->u.object_data;
+            if (JS_VALUE_GET_TAG(js_object_data(p)) == JS_TAG_BOOL)
+                return js_object_data(p);
         }
     }
     return JS_ThrowTypeError(ctx, "not a boolean");
@@ -49427,8 +49455,8 @@ static int js_string_get_own_property(JSContext *ctx,
     /* This is a class exotic method: obj class_id is JS_CLASS_STRING */
     if (__JS_AtomIsTaggedInt(prop)) {
         p = JS_VALUE_GET_OBJ(obj);
-        if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_STRING) {
-            p1 = JS_VALUE_GET_STRING(p->u.object_data);
+        if (JS_VALUE_GET_TAG(js_object_data(p)) == JS_TAG_STRING) {
+            p1 = JS_VALUE_GET_STRING(js_object_data(p));
             idx = __JS_AtomToUInt32(prop);
             if (idx < p1->len) {
                 if (desc) {
@@ -49458,9 +49486,9 @@ static int js_string_define_own_property(JSContext *ctx,
     if (__JS_AtomIsTaggedInt(prop)) {
         idx = __JS_AtomToUInt32(prop);
         p = JS_VALUE_GET_OBJ(this_obj);
-        if (JS_VALUE_GET_TAG(p->u.object_data) != JS_TAG_STRING)
+        if (JS_VALUE_GET_TAG(js_object_data(p)) != JS_TAG_STRING)
             goto def;
-        p1 = JS_VALUE_GET_STRING(p->u.object_data);
+        p1 = JS_VALUE_GET_STRING(js_object_data(p));
         if (idx >= p1->len)
             goto def;
         if (!check_define_prop_flags(JS_PROP_ENUMERABLE, flags))
@@ -49545,8 +49573,8 @@ static JSValue js_thisStringValue(JSContext *ctx, JSValueConst this_val)
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (p->class_id == JS_CLASS_STRING) {
-            if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_STRING)
-                return js_dup(p->u.object_data);
+            if (JS_VALUE_GET_TAG(js_object_data(p)) == JS_TAG_STRING)
+                return js_dup(js_object_data(p));
         }
     }
     return JS_ThrowTypeError(ctx, "not a string");
@@ -54158,7 +54186,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 goto exception;
             goto concat_primitive;
         } else if (cl == JS_CLASS_BOOLEAN || cl == JS_CLASS_BIG_INT) {
-            set_value(ctx, &val, js_dup(p->u.object_data));
+            set_value(ctx, &val, js_dup(js_object_data(p)));
             goto concat_primitive;
         } else if (cl == JS_CLASS_RAWJSON) {
             JSValue val1;
@@ -55736,8 +55764,8 @@ static JSValue js_thisSymbolValue(JSContext *ctx, JSValueConst this_val)
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (p->class_id == JS_CLASS_SYMBOL) {
-            if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_SYMBOL)
-                return js_dup(p->u.object_data);
+            if (JS_VALUE_GET_TAG(js_object_data(p)) == JS_TAG_SYMBOL)
+                return js_dup(js_object_data(p));
         }
     }
     return JS_ThrowTypeError(ctx, "not a symbol");
@@ -59896,8 +59924,8 @@ static __exception int JS_ThisTimeValue(JSContext *ctx, double *valp,
 {
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
-        if (p->class_id == JS_CLASS_DATE && JS_IsNumber(p->u.object_data))
-            return JS_ToFloat64(ctx, valp, p->u.object_data);
+        if (p->class_id == JS_CLASS_DATE && JS_IsNumber(js_object_data(p)))
+            return JS_ToFloat64(ctx, valp, js_object_data(p));
     }
     JS_ThrowTypeError(ctx, "not a Date object");
     return -1;
@@ -59908,9 +59936,9 @@ static JSValue JS_SetThisTimeValue(JSContext *ctx, JSValueConst this_val, double
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (p->class_id == JS_CLASS_DATE) {
-            JS_FreeValue(ctx, p->u.object_data);
-            p->u.object_data = js_float64(v);
-            return js_dup(p->u.object_data);
+            JS_FreeValue(ctx, js_object_data(p));
+            js_object_data_set(p, js_float64(v));
+            return js_dup(js_object_data(p));
         }
     }
     return JS_ThrowTypeError(ctx, "not a Date object");
@@ -60276,8 +60304,8 @@ static JSValue js_date_constructor(JSContext *ctx, JSValueConst new_target,
         JSValue v, dv;
         if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT) {
             JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
-            if (p->class_id == JS_CLASS_DATE && JS_IsNumber(p->u.object_data)) {
-                if (JS_ToFloat64(ctx, &val, p->u.object_data))
+            if (p->class_id == JS_CLASS_DATE && JS_IsNumber(js_object_data(p))) {
+                if (JS_ToFloat64(ctx, &val, js_object_data(p)))
                     return JS_EXCEPTION;
                 val = time_clip(val);
                 goto has_val;
@@ -61115,8 +61143,8 @@ static JSValue js_thisBigIntValue(JSContext *ctx, JSValueConst this_val)
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (p->class_id == JS_CLASS_BIG_INT) {
-            if (JS_IsBigInt(p->u.object_data))
-                return js_dup(p->u.object_data);
+            if (JS_IsBigInt(js_object_data(p)))
+                return js_dup(js_object_data(p));
         }
     }
     return JS_ThrowTypeError(ctx, "not a BigInt");
