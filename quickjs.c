@@ -8451,6 +8451,7 @@ typedef struct JSMemoryUsage_helper {
     int64_t js_func_code_size;
     int64_t js_func_pc2line_count;
     int64_t js_func_pc2line_size;
+    JSMemoryUsageDetail d;
 } JSMemoryUsage_helper;
 
 static void compute_value_size(JSValue val, JSMemoryUsage_helper *hp);
@@ -8518,7 +8519,7 @@ static void compute_value_size(JSValue val, JSMemoryUsage_helper *hp)
     }
 }
 
-void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
+static void compute_memory_usage(JSRuntime *rt, JSMemoryUsage *s, JSMemoryUsageDetail *d)
 {
     struct list_head *el, *el1;
     int i;
@@ -8590,6 +8591,14 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
             compute_bytecode_size((JSFunctionBytecode *)gp, hp);
             continue;
+        } else if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_VAR_REF) {
+            /* every var ref once, open or detached, whatever holds it */
+            JSVarRef *var_ref = (JSVarRef *)gp;
+            hp->d.var_ref_count++;
+            hp->d.var_ref_size += sizeof(*var_ref);
+            if (var_ref->is_detached)
+                compute_value_size(var_ref->value, hp);
+            continue;
         } else if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT) {
             continue;
         }
@@ -8649,22 +8658,11 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
             {
                 JSFunctionBytecode *b = p->u.func.function_bytecode;
                 JSVarRef **var_refs = p->u.func.var_refs;
-                /* home_object: object will be accounted for in list scan */
+                /* home_object: object will be accounted for in list scan; the var refs
+                   themselves are GC objects, counted once each in the list scan */
                 if (var_refs) {
-                    s->memory_used_count++;
-                    s->js_func_size += b->closure_var_count * sizeof(*var_refs);
-                    for (i = 0; i < b->closure_var_count; i++) {
-                        if (var_refs[i]) {
-                            double ref_count = JS_REF_COUNT(var_refs[i]);
-                            s->memory_used_count += 1 / ref_count;
-                            s->js_func_size += sizeof(*var_refs[i]) / ref_count;
-                            /* handle non object closed values */
-                            if (var_refs[i]->pvalue == &var_refs[i]->value) {
-                                /* potential multiple count */
-                                compute_value_size(var_refs[i]->value, hp);
-                            }
-                        }
-                    }
+                    hp->d.closure_var_slots += b->closure_var_count;
+                    hp->d.closure_var_size += b->closure_var_count * sizeof(*var_refs);
                 }
             }
             break;
@@ -8715,6 +8713,30 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
                 }
             }
             break;
+        case JS_CLASS_MAP:               /* u.map_state */
+        case JS_CLASS_SET:               /* u.map_state */
+        case JS_CLASS_WEAKMAP:           /* u.map_state */
+        case JS_CLASS_WEAKSET:           /* u.map_state */
+            {
+                JSMapState *ms = p->u.map_state;
+                if (ms) {
+                    hp->d.map_count++;
+                    hp->d.map_size += sizeof(*ms);
+                    if (ms->hash_table)
+                        hp->d.map_size += ms->hash_size * sizeof(ms->hash_table[0]);
+                    list_for_each(el1, &ms->records) {
+                        JSMapRecord *mr = list_entry(el1, JSMapRecord, link);
+                        hp->d.map_record_count++;
+                        hp->d.map_size += sizeof(*mr);
+                        if (!mr->empty) {
+                            if (!ms->is_weak)
+                                compute_value_size(mr->key, hp);
+                            compute_value_size(mr->value, hp);
+                        }
+                    }
+                }
+            }
+            break;
         case JS_CLASS_ARRAY_BUFFER:      /* u.array_buffer */
         case JS_CLASS_SHARED_ARRAY_BUFFER: /* u.array_buffer */
             {
@@ -8743,10 +8765,6 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         case JS_CLASS_FLOAT32_ARRAY:     /* u.typed_array / u.array */
         case JS_CLASS_FLOAT64_ARRAY:     /* u.typed_array / u.array */
         case JS_CLASS_DATAVIEW:          /* u.typed_array */
-        case JS_CLASS_MAP:               /* u.map_state */
-        case JS_CLASS_SET:               /* u.map_state */
-        case JS_CLASS_WEAKMAP:           /* u.map_state */
-        case JS_CLASS_WEAKSET:           /* u.map_state */
         case JS_CLASS_MAP_ITERATOR:      /* u.map_iterator_data */
         case JS_CLASS_SET_ITERATOR:      /* u.map_iterator_data */
         case JS_CLASS_ARRAY_ITERATOR:    /* u.array_iterator_data */
@@ -8797,7 +8815,11 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
     s->str_count = round(mem.str_count);
     s->str_size = round(mem.str_size);
     s->js_func_count = mem.js_func_count;
-    s->js_func_size = round(mem.js_func_size);
+    /* closures' variables are part of the functions (as upstream meant: it added them to
+       s->js_func_size, then overwrote it here) */
+    s->js_func_size = round(mem.js_func_size) + mem.d.var_ref_size + mem.d.closure_var_size;
+    s->memory_used_size += mem.d.map_size;
+    s->memory_used_count += mem.d.var_ref_count + mem.d.map_count + mem.d.map_record_count;
     s->js_func_code_size = mem.js_func_code_size;
     s->js_func_pc2line_count = mem.js_func_pc2line_count;
     s->js_func_pc2line_size = mem.js_func_pc2line_size;
@@ -8808,6 +8830,19 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
     s->memory_used_size += s->atom_size + s->str_size +
         s->obj_size + s->prop_size + s->shape_size +
         s->js_func_size + s->js_func_code_size + s->js_func_pc2line_size;
+    if (d)
+        *d = mem.d;
+}
+
+void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
+{
+    compute_memory_usage(rt, s, NULL);
+}
+
+void JS_ComputeMemoryUsageDetail(JSRuntime *rt, JSMemoryUsageDetail *d)
+{
+    JSMemoryUsage s;
+    compute_memory_usage(rt, &s, d);
 }
 
 void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt)

@@ -626,6 +626,15 @@ typedef struct JSMemoryUsage {
 } JSMemoryUsage;
 
 JS_EXTERN void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s);
+/* embedded-browser patch: the parts of JS_ComputeMemoryUsage's totals that JSMemoryUsage has no
+   field of its own for. js_func_size includes the var refs and the var_refs arrays,
+   memory_used_size the Map/Set state and records. */
+typedef struct JSMemoryUsageDetail {
+    int64_t var_ref_count, var_ref_size;         /* closure variables (JSVarRef) */
+    int64_t closure_var_slots, closure_var_size; /* closures' var_refs arrays */
+    int64_t map_count, map_record_count, map_size; /* Map/Set/WeakMap/WeakSet state and records */
+} JSMemoryUsageDetail;
+JS_EXTERN void JS_ComputeMemoryUsageDetail(JSRuntime *rt, JSMemoryUsageDetail *d);
 JS_EXTERN void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt);
 
 #ifdef QJS_CODE_CENSUS
