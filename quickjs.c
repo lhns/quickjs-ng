@@ -4481,6 +4481,36 @@ static JSAtom __JS_NewAtom8(JSRuntime *rt, const uint8_t *buf, uint32_t len, int
     return __JS_NewAtomHashed(rt, str, atom_type, h, h1);
 }
 
+/* embedded-browser patch (docs/js/runtime-strings.md, design 2): a short value equal to a
+   string atom is that atom's string, not a copy, as JS_AtomToString's results already are. A
+   value's reference counts like any other on the string, so the atom lives until its last
+   atom or value reference goes, then is freed as usual. Only up to this many characters: the
+   lookup hashes the characters, and longer values rarely equal an atom. */
+#define JS_ATOM_SHARE_MAX_LEN 32
+
+static JSValue js_new_string_utf8(JSContext *ctx, const char *buf, size_t buf_len, bool share);
+
+/* The string of the string atom (not a symbol) equal to the `len` 8-bit chars at `buf`, as a
+   new value reference, or NULL: never makes an atom. */
+static JSString *js_find_atom_string8(JSRuntime *rt, const uint8_t *buf, size_t len)
+{
+    uint32_t h, i;
+    JSAtomStruct *p;
+
+    if (len == 0 || len > JS_ATOM_SHARE_MAX_LEN)
+        return NULL;
+    h = hash_string8(buf, len, JS_ATOM_TYPE_STRING) & JS_ATOM_HASH_MASK;
+    for(i = rt->atom_hash[h & (rt->atom_hash_size - 1)]; i != 0; i = p->hash_next) {
+        p = rt->atom_array[i];
+        if (p->hash == h && p->atom_type == JS_ATOM_TYPE_STRING && p->len == len &&
+            !p->is_wide_char && memcmp(str8(p), buf, len) == 0) {
+            JS_REF_COUNT(p)++;
+            return p;
+        }
+    }
+    return NULL;
+}
+
 // XXX: `str` must be raw 8-bit contents. No UTF-8 encoded strings
 static JSAtom __JS_FindAtom(JSRuntime *rt, const char *str, size_t len,
                             int atom_type)
@@ -4594,7 +4624,7 @@ JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
         if (atom)
             return atom;
     }
-    val = JS_NewStringLen(ctx, str, len);
+    val = js_new_string_utf8(ctx, str, len, false);
     if (JS_IsException(val))
         return JS_ATOM_NULL;
     return JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
@@ -5592,8 +5622,9 @@ static JSValue string_buffer_end(StringBuffer *s)
     return JS_MKPTR(JS_TAG_STRING, str);
 }
 
-/* create a string from a UTF-8 buffer */
-JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
+/* create a string from a UTF-8 buffer; `share`: a short ASCII string equal to a string atom
+   is the atom's string (js_find_atom_string8) */
+static JSValue js_new_string_utf8(JSContext *ctx, const char *buf, size_t buf_len, bool share)
 {
     JSString *str;
     size_t len;
@@ -5609,6 +5640,11 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
 
     switch (kind) {
     case UTF8_PLAIN_ASCII:
+        if (share) {
+            str = js_find_atom_string8(ctx->rt, (const uint8_t *)buf, len);
+            if (str)
+                break;
+        }
         str = js_alloc_string(ctx, len, 0);
         if (unlikely(!str))
             return JS_EXCEPTION;
@@ -5633,6 +5669,11 @@ JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
         break;
     }
     return JS_MKPTR(JS_TAG_STRING, str);
+}
+
+JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
+{
+    return js_new_string_utf8(ctx, buf, buf_len, true);
 }
 
 JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
@@ -6324,7 +6365,10 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
     if (p2->len == 0) {
         goto ret_op1;
     }
-    if (JS_REF_COUNT(p1) == 1 && p1->is_wide_char == p2->is_wide_char
+    /* embedded-browser patch: not on an atom's string, which a value can hold alone (an
+       atom's string as a value, design 2 and JS_AtomToString): its contents would no longer
+       match its hash, and an equal string would find another atom */
+    if (JS_REF_COUNT(p1) == 1 && !p1->atom_type && p1->is_wide_char == p2->is_wide_char
     &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
         /* Concatenate in place in available space at the end of p1 */
         if (p1->is_wide_char) {
@@ -24486,16 +24530,20 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     /* embedded-browser patch (docs/js/runtime-strings.md): size the string when it is made.
        The arena never moves a block to a smaller class when it shrinks, so a string built in
        a fixed 48-character buffer kept a 72-byte block whatever its length. A string of
-       printable ASCII without escapes is made from its source span at its length; any other
-       gets a buffer of its source length, which bounds its characters. */
+       printable ASCII without escapes is made from its source span at its length, or is the
+       string of an equal atom (js_find_atom_string8, design 2); any other gets a buffer of
+       its source length, which bounds its characters. */
     p = *pp;
     q = p;
     while (q < s->buf_end && *q != '"' && *q != '\\' && *q >= 0x20 && *q < 0x80)
         q++;
     if (q < s->buf_end && *q == '"') {
         JSValue str;
+        JSString *atom_str;
         if (q == p)
             str = js_empty_string(s->ctx->rt);
+        else if ((atom_str = js_find_atom_string8(s->ctx->rt, p, q - p)))
+            str = JS_MKPTR(JS_TAG_STRING, atom_str);
         else
             str = js_new_string8_len(s->ctx, (const char *)p, q - p);
         if (JS_IsException(str))
