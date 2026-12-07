@@ -1275,6 +1275,63 @@ static void slice_string_tocstring(void)
     JS_FreeRuntime(rt);
 }
 
+static int live_allocs;
+
+static void *counting_calloc(void *opaque, size_t count, size_t size)
+{
+    void *p = calloc(count, size);
+    live_allocs += p != NULL;
+    return p;
+}
+
+static void *counting_malloc(void *opaque, size_t size)
+{
+    void *p = malloc(size);
+    live_allocs += p != NULL;
+    return p;
+}
+
+static void counting_free(void *opaque, void *ptr)
+{
+    live_allocs -= ptr != NULL;
+    free(ptr);
+}
+
+static void *counting_realloc(void *opaque, void *ptr, size_t size)
+{
+    void *p = realloc(ptr, size);
+    if (!ptr)
+        live_allocs += p != NULL;
+    else if (!size && !p)
+        live_allocs--;
+    return p;
+}
+
+// a slice used as a property key becomes the atom: freeing the atom releases its parent
+static void slice_string_atom(void)
+{
+    static const JSMallocFunctions mf = {
+        counting_calloc, counting_malloc, counting_free, counting_realloc, NULL
+    };
+    static const char *const keys[] = {
+        "('\\u0100' + 'zq'.repeat(600)).slice(1)", // wide, over the slice threshold
+        "'zq'.repeat(1200).slice(1)",              // 8-bit
+    };
+    for (size_t i = 0; i < countof(keys); i++) {
+        char code[256];
+        live_allocs = 0;
+        JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        snprintf(code, sizeof(code), "var o = {}; o[%s] = 1; Object.keys(o)[0].length", keys[i]);
+        JSValue ret = eval(ctx, code);
+        assert(JS_IsNumber(ret));
+        JS_FreeValue(ctx, ret);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        assert(live_allocs == 0);
+    }
+}
+
 static void immutable_array_buffer(void)
 {
     JSValue obj, ret;
@@ -2184,6 +2241,7 @@ int main(void)
     proxy_own_keys_huge_length();
     global_object_prototype();
     slice_string_tocstring();
+    slice_string_atom();
     immutable_array_buffer();
     shared_array_buffer_growth();
     get_uint8array();

@@ -4539,10 +4539,19 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
     if (unlikely(p->first_weak_ref)) {
         reset_weak_ref(rt, &p->first_weak_ref);
     }
-    /* free the string structure */
+    /* free the string structure, and what it points to as js_free_string0 does: a slice or
+       an indirect string can become an atom (__JS_NewAtom keeps the string it is given) */
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     list_del(&p->link);
 #endif
+    switch (p->kind) {
+    case JS_STRING_KIND_SLICE:
+        js_free_string(rt, ((JSStringSlice *)&p[1])->parent);
+        break;
+    case JS_STRING_KIND_INDIRECT:
+        js_free_rt(rt, strv(p));
+        break;
+    }
     js_free_rt(rt, p);
     rt->atom_count--;
     assert(rt->atom_count >= 0);
