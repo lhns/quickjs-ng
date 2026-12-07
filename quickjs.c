@@ -24481,11 +24481,39 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     int i;
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
+    const uint8_t *q;
 
-    if (string_buffer_init(s->ctx, b, 48))
+    /* embedded-browser patch (docs/js/runtime-strings.md): size the string when it is made.
+       The arena never moves a block to a smaller class when it shrinks, so a string built in
+       a fixed 48-character buffer kept a 72-byte block whatever its length. A string of
+       printable ASCII without escapes is made from its source span at its length; any other
+       gets a buffer of its source length, which bounds its characters. */
+    p = *pp;
+    q = p;
+    while (q < s->buf_end && *q != '"' && *q != '\\' && *q >= 0x20 && *q < 0x80)
+        q++;
+    if (q < s->buf_end && *q == '"') {
+        JSValue str;
+        if (q == p)
+            str = js_empty_string(s->ctx->rt);
+        else
+            str = js_new_string8_len(s->ctx, (const char *)p, q - p);
+        if (JS_IsException(str))
+            return -1;
+        s->token.val = TOK_STRING;
+        s->token.u.str.sep = '"';
+        s->token.u.str.str = str;
+        *pp = q + 1;
+        return 0;
+    }
+    while (q < s->buf_end && *q != '"') {
+        if (*q == '\\')
+            q++;
+        q++;
+    }
+    if (string_buffer_init(s->ctx, b, min_int(q - p, JS_STRING_LEN_MAX)))
         goto fail;
 
-    p = *pp;
     for(;;) {
         if (p >= s->buf_end) {
             goto end_of_input;
