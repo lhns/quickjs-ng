@@ -9942,23 +9942,35 @@ static JSValue js_bytecode_eval(JSContext *ctx, const uint8_t *bytecode,
     JSValue obj, fun, result;
     int i;
 
+    /* an argument that could not be made (out of memory) fails the whole builtin,
+       so nothing half made is cached by the autoinit */
+    for (i = 0; i < argc; i++) {
+        if (JS_IsException(argv[i]))
+            goto fail;
+    }
     obj = JS_ReadObject(ctx, bytecode, len, JS_READ_OBJ_BYTECODE);
     if (JS_IsException(obj))
-        return JS_EXCEPTION;
+        goto fail;
     fun = JS_EvalFunction(ctx, obj);
     if (JS_IsException(fun))
-        return JS_EXCEPTION;
+        goto fail;
     assert(JS_IsFunction(ctx, fun));
     result = JS_Call(ctx, fun, JS_UNDEFINED, argc, vc(argv));
     for (i = 0; i < argc; i++)
         JS_FreeValue(ctx, argv[i]);
     JS_FreeValue(ctx, fun);
+    if (JS_IsException(result))
+        return JS_EXCEPTION;
     if (JS_SetPrototypeInternal(ctx, result, ctx->function_proto,
                                 /*throw_flag*/true) < 0) {
         JS_FreeValue(ctx, result);
         return JS_EXCEPTION;
     }
     return result;
+ fail:
+    for (i = 0; i < argc; i++)
+        JS_FreeValue(ctx, argv[i]);
+    return JS_EXCEPTION;
 }
 
 static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
@@ -11685,7 +11697,7 @@ retry:
             } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
                 /* Instantiate property and retry (potentially useless) */
                 if (JS_AutoInitProperty(ctx, p1, prop, pr, prs))
-                    return -1;
+                    goto fail;
                 goto retry2;
             } else if (!(prs->flags & JS_PROP_WRITABLE)) {
                 goto read_only_prop;
@@ -54326,9 +54338,16 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             sep = js_dup(jsc->empty);
             sep1 = js_dup(jsc->empty);
         }
-        v = js_array_push(ctx, jsc->stack, 1, vc(&val), 0);
-        if (check_exception_free(ctx, v))
-            goto exception;
+        {
+            /* a define at the end, not push(): an index made read-only or given a
+               setter on Array.prototype cannot get in the way */
+            int64_t depth;
+            if (js_get_length64(ctx, &depth, jsc->stack))
+                goto exception;
+            if (JS_CreateDataPropertyUint32(ctx, jsc->stack, depth, js_dup(val),
+                                            JS_PROP_THROW) < 0)
+                goto exception;
+        }
         ret = js_is_array(ctx, val);
         if (ret < 0)
             goto exception;
@@ -54521,7 +54540,10 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                     goto exception;
                 }
                 if (!JS_ToBoolFree(ctx, present)) {
-                    if (JS_SetPropertyInt64(ctx, jsc->property_list, j++, v) < 0)
+                    /* a define, so a setter or a read-only index on
+                       Array.prototype cannot get in the way */
+                    if (JS_CreateDataPropertyUint32(ctx, jsc->property_list, j++, v,
+                                                    JS_PROP_THROW) < 0)
                         goto exception;
                 } else {
                     JS_FreeValue(ctx, v);

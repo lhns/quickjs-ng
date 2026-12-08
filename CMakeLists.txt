@@ -455,6 +455,14 @@ target_compile_definitions(api-test PRIVATE ${qjs_defines})
 target_link_libraries(api-test PRIVATE qjs)
 add_qjs_libc_if_needed(api-test)
 
+# embedded-browser patch: objects the engine makes are whole or not made on out of memory
+add_executable(oom-props-test
+    oom-props-test.c
+)
+target_compile_definitions(oom-props-test PRIVATE ${qjs_defines})
+target_link_libraries(oom-props-test PRIVATE qjs)
+add_qjs_libc_if_needed(oom-props-test)
+
 add_executable(lre-test
     lre-test.c
     libregexp.c

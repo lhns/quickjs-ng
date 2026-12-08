@@ -85,6 +85,24 @@ static const char *script =
     "  limit(0);\n"
     "  if (typeof f.prototype !== 'object') throw new Error('lazy prototype lost at step ' + k);\n"
     "}\n"
+    /* builtins made from bytecode on first access: a failed argument fails the builtin
+       (and frees the others) instead of caching a builtin built on an exception */
+    "for (const [name, get, use] of [\n"
+    "    ['Iterator.zip', () => Iterator.zip, () => JSON.stringify(Array.from(Iterator.zip([[1, 2], [3, 4]]))) === '[[1,3],[2,4]]'],\n"
+    "    ['Iterator.zipKeyed', () => Iterator.zipKeyed, () => JSON.stringify(Array.from(Iterator.zipKeyed({ a: [1], b: [2] }))) === '[{\"a\":1,\"b\":2}]'],\n"
+    "    ['Array.fromAsync', () => Array.fromAsync, () => typeof Array.fromAsync === 'function']]) {\n"
+    "  let made = false;\n"
+    "  for (let k = 0; k < 4000 && !made; k++) {\n"
+    "    gc(); const base = used();\n"
+    "    limit(base + k * 16);\n"
+    "    try { made = typeof get() === 'function'; } catch (e) {}\n"
+    "    limit(0);\n"
+    "  }\n"
+    "  if (!made || !use()) throw new Error(name + ': made half');\n"
+    "}\n"
+    /* the JSON property list is defined, not set (no memory pressure involved) */
+    "Object.defineProperty(Array.prototype, 0, { value: 1, writable: false });\n"
+    "if (JSON.stringify({ a: 1 }, ['a']) !== '{\"a\":1}') throw new Error('JSON property list');\n"
     "'ok'\n";
 
 int main(void)
