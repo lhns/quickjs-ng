@@ -150,6 +150,24 @@ int main(void)
             "bad.join(',')",
             "");
 
+    /* the other places that take a string over: a symbol made from a shared value copies it
+       (the atom stays a string atom), a slice of an atom's string keeps the atom alive and
+       becomes a key of its own, and a shared value survives its atom's last other reference */
+    eval_ok(ctx,
+            "var out = [];"
+            "var o = { alpha: 1 };"
+            "var a = JSON.parse('\"alpha\"');"
+            "var y = Symbol(a); var z = Symbol.for(a);"
+            "out.push(y.description, z === Symbol.for('alpha'), o[a], a in o, typeof a);"
+            "var long = 'k'.repeat(1500) + 'tail';"
+            "var mk = new Function('return { ' + long + ': 7 };');"
+            "var sl = (function () { var t = mk(); var k = Object.keys(t)[0]; return k.substring(0, 1504 - 4); })();"
+            "var q = {}; q[sl] = 8; out.push(sl.length, q['k'.repeat(1500)], Object.keys(q)[0] === sl);"
+            "var held = (function () { var t = JSON.parse('{\"once\":1}'); return JSON.parse('[\"once\"]')[0]; })();"
+            "out.push(held, held + '!', ({ once: 2 })[held]);"
+            "out.join(',')",
+            "alpha,true,1,true,string,1500,8,true,once,once!,2");
+
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     printf("string-atom-test: ok\n");
