@@ -37,6 +37,8 @@ static JSValue js_gc(JSContext *ctx, JSValueConst this_val, int argc, JSValueCon
     return JS_UNDEFINED;
 }
 
+/* A Promise catches what its executor throws, so an executor that cannot run under the limit
+   counts as "not made" (the case throws), not as half made. */
 static const char *script =
     "'use strict';\n"
     "const has = (o, ...k) => k.every(n => Object.getOwnPropertyDescriptor(o, n) !== undefined);\n"
@@ -50,7 +52,7 @@ static const char *script =
     "  ['generator', () => function* gen() {}, f => has(f, 'length', 'name', 'prototype') && typeof f.prototype === 'object'],\n"
     "  ['class', () => class C { constructor(a, b, c) {} }, f => has(f, 'length', 'name', 'prototype') && f.length === 3],\n"
     "  ['bind', () => Math.max.bind(null, 1), f => has(f, 'length', 'name') && f.name === 'bound max'],\n"
-    "  ['resolving functions', () => { let r; new Promise(res => { r = res; }); return r; }, f => has(f, 'length', 'name') && f.length === 1],\n"
+    "  ['resolving functions', () => { let r; new Promise(res => { r = res; }); if (r === undefined) throw 0; return r; }, f => has(f, 'length', 'name') && f.length === 1],\n"
     "  ['for-in', () => { const k = []; for (const n in big) k.push(n); return k; }, k => k.length === 24],\n"
     "  ['for-in through a prototype', () => { const k = []; for (const n in slow) k.push(n); return k; }, k => k.length === 26],\n"
     "  ['descriptor', () => Object.getOwnPropertyDescriptor(big, 'k3'), d => has(d, 'value', 'writable', 'enumerable', 'configurable')],\n"
