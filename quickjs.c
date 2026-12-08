@@ -7044,10 +7044,12 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
     p->shape = sh;
-    /* an object without properties gets its array with the first one (add_property);
-       an array always has one, for the length it is given below without a check */
+    /* an object without properties gets its array with the first one (add_property).
+       An array always has one, for the length it is given below without a check, and an
+       error too: its message is added at once, and when the error reports out of memory,
+       allocating then would lose the message */
     p->prop = NULL;
-    if ((sh->prop_count != 0 || class_id == JS_CLASS_ARRAY) &&
+    if ((sh->prop_count != 0 || class_id == JS_CLASS_ARRAY || class_id == JS_CLASS_ERROR) &&
         unlikely(!(p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size)))) {
         js_free(ctx, p);
     fail:
