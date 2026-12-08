@@ -6352,7 +6352,11 @@ static JSValue JS_ConcatString2(JSContext *ctx, JSValue op1, JSValue op2)
     if (p2->len == 0) {
         goto ret_op1;
     }
-    if (JS_REF_COUNT(p1) == 1 && p1->is_wide_char == p2->is_wide_char
+    /* embedded-browser patch (docs/js/runtime-strings.md): not on an atom's string. A value
+       can hold one alone (Object.keys and other JS_AtomToString results); appending in place
+       would leave the atom in its hash chain with new contents, and an equal string would
+       then find a different atom. */
+    if (JS_REF_COUNT(p1) == 1 && !p1->atom_type && p1->is_wide_char == p2->is_wide_char
     &&  js_malloc_usable_size(ctx, p1) >= sizeof(*p1) + ((p1->len + p2->len) << p2->is_wide_char) + 1 - p1->is_wide_char) {
         /* Concatenate in place in available space at the end of p1 */
         if (p1->is_wide_char) {
