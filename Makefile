@@ -96,6 +96,7 @@ stats: $(QJS)
 jscheck: CFLAGS=-I. -D_GNU_SOURCE -DJS_CHECK_JSVALUE -Wall -Werror -fsyntax-only -c -o /dev/null
 jscheck:
 	$(CC) $(CFLAGS) api-test.c
+	$(CC) $(CFLAGS) oom-props-test.c
 	$(CC) $(CFLAGS) ctest.c
 	$(CC) $(CFLAGS) fuzz.c
 	$(CC) $(CFLAGS) gen/function_source.c
