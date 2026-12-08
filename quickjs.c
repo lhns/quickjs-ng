@@ -8583,14 +8583,7 @@ static void compute_memory_usage(JSRuntime *rt, JSMemoryUsage *s, JSMemoryUsageD
             if (m->export_entries) {
                 s->memory_used_count += 1;
                 s->memory_used_size += m->export_entries_count * sizeof(*m->export_entries);
-                for (i = 0; i < m->export_entries_count; i++) {
-                    JSExportEntry *me = &m->export_entries[i];
-                    if (me->export_type == JS_EXPORT_TYPE_LOCAL && me->u.local.var_ref) {
-                        /* potential multiple count */
-                        s->memory_used_count += 1;
-                        compute_value_size(me->u.local.var_ref->value, hp);
-                    }
-                }
+                /* the export var refs are GC objects, counted once from the GC list */
             }
             if (m->star_export_entries) {
                 s->memory_used_count += 1;
@@ -24650,11 +24643,16 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
        a fixed 48-character buffer kept a 72-byte block whatever its length. A string of
        printable ASCII without escapes is made from its source span at its length, or is the
        string of an equal atom (js_find_atom_string8, design 2); any other gets a buffer of
-       its source length, which bounds its characters. */
+       exactly its UTF-16 length, 16-bit from the start if any unit needs it, so that it
+       neither widens nor shrinks within a size class (the arena keeps the block then). */
     p = *pp;
     q = p;
     while (q < s->buf_end && *q != '"' && *q != '\\' && *q >= 0x20 && *q < 0x80)
         q++;
+    if (q - p > JS_STRING_LEN_MAX) {
+        JS_ThrowRangeError(s->ctx, "invalid string length");
+        return -1;
+    }
     if (q < s->buf_end && *q == '"') {
         JSValue str;
         JSString *atom_str;
@@ -24672,13 +24670,49 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
         *pp = q + 1;
         return 0;
     }
-    while (q < s->buf_end && *q != '"') {
-        if (*q == '\\')
-            q++;
-        q++;
+    {
+        /* count the units the loop below will write: an escape is one (a \uXXXX surrogate
+           pair is two escapes), a UTF-8 sequence one, or two above U+FFFF. Malformed input is
+           counted roughly; the loop below throws for it. */
+        size_t units = q - p;
+        bool wide = false;
+        while (q < s->buf_end && *q != '"') {
+            if (*q == '\\') {
+                if (q + 5 < s->buf_end && q[1] == 'u') {
+                    uint32_t h = 0;
+                    int k, d = 0;
+                    for (k = 2; k < 6 && (d = from_hex(q[k])) >= 0; k++)
+                        h = (h << 4) | d;
+                    if (d >= 0 && h >= 0x100)
+                        wide = true;
+                    q += k;
+                } else {
+                    q += 2;
+                }
+            } else if (*q >= 0x80) {
+                const uint8_t *q_next;
+                c = utf8_decode(q, &q_next);
+                if (q_next == q) {
+                    q++;
+                } else {
+                    if (c >= 0x100)
+                        wide = true;
+                    if (c > 0xFFFF)
+                        units++;
+                    q = q_next;
+                }
+            } else {
+                q++;
+            }
+            units++;
+        }
+        if (units > JS_STRING_LEN_MAX) {
+            JS_ThrowRangeError(s->ctx, "invalid string length");
+            return -1;
+        }
+        if (string_buffer_init2(s->ctx, b, units, wide))
+            goto fail;
     }
-    if (string_buffer_init(s->ctx, b, min_int(q - p, JS_STRING_LEN_MAX)))
-        goto fail;
 
     for(;;) {
         if (p >= s->buf_end) {
