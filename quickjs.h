@@ -1239,6 +1239,12 @@ JS_EXTERN void JS_SetHostPromiseRejectionTracker(JSRuntime *rt, JSHostPromiseRej
 /* return != 0 if the JS code needs to be interrupted */
 typedef int JSInterruptHandler(JSRuntime *rt, void *opaque);
 JS_EXTERN void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
+/* Date's local time zone: return UTC minus local time in minutes (as
+   Date.prototype.getTimezoneOffset) at time_ms, ms from 1970 in UTC, or with
+   is_local a local time being converted to UTC. Unset (NULL), the C library's
+   zone is used. */
+typedef int JSTimezoneOffsetFunc(JSContext *ctx, int64_t time_ms, bool is_local);
+JS_EXTERN void JS_SetTimezoneOffsetFunc(JSRuntime *rt, JSTimezoneOffsetFunc *func);
 /* if can_block is true, Atomics.wait() can be used */
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
 /* set the [IsHTMLDDA] internal slot */

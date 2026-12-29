@@ -2216,6 +2216,84 @@ void new_typed_array(void)
     JS_FreeRuntime(rt);
 }
 
+/* An hour east of UTC, and 02:00-03:00 local of 1970-01-01 missing (a gap). */
+static int tz_offset_east(JSContext *ctx, int64_t time_ms, bool is_local)
+{
+    if (is_local)
+        return time_ms >= 2 * 3600000 ? -120 : -60;
+    return time_ms >= 3600000 ? -120 : -60;
+}
+
+static int64_t eval_int(JSContext *ctx, const char *code)
+{
+    int64_t v;
+    JSValue ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    assert(0 == JS_ToInt64(ctx, &v, ret));
+    JS_FreeValue(ctx, ret);
+    return v;
+}
+
+static void timezone_offset_func(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+
+    JS_SetTimezoneOffsetFunc(rt, tz_offset_east);
+    /* UTC to local: getHours, getTimezoneOffset */
+    assert(eval_int(ctx, "new Date(0).getHours()") == 1);
+    assert(eval_int(ctx, "new Date(0).getTimezoneOffset()") == -60);
+    assert(eval_int(ctx, "new Date(7200000).getHours()") == 4);
+    /* local to UTC: the constructor and setters ask with is_local */
+    assert(eval_int(ctx, "new Date(1970, 0, 1, 1).getTime()") == 0);
+    assert(eval_int(ctx, "new Date(1970, 0, 1, 4).getTime()") == 7200000);
+    assert(eval_int(ctx, "new Date(0).setHours(1)") == 0);
+    /* Date.UTC and toISOString do not ask */
+    assert(eval_int(ctx, "Date.UTC(1970, 0, 1, 1)") == 3600000);
+    JS_SetTimezoneOffsetFunc(rt, NULL);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+static int refuse_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
+                      JSValueConst value, JSValueConst receiver, int flags)
+{
+    return 0; /* refused, the flags ignored (as rquickjs does) */
+}
+
+static void exotic_set_refusal_throws_in_strict_code(void)
+{
+    static JSClassExoticMethods exotic = { .set_property = refuse_set };
+    JSClassDef def = (JSClassDef){ .class_name = "Refuse", .exotic = &exotic };
+    JSClassID class_id = 0;
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx;
+    JSValue obj, global, ret;
+
+    JS_NewClassID(rt, &class_id);
+    assert(0 == JS_NewClass(rt, class_id, &def));
+    ctx = JS_NewContext(rt);
+    obj = JS_NewObjectClass(ctx, class_id);
+    global = JS_GetGlobalObject(ctx);
+    assert(JS_SetPropertyStr(ctx, global, "o", obj) == 1);
+    ret = eval(ctx, "o.x = 1; 'ok'");
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    assert(eval_int(ctx, "Reflect.set(o, 'x', 1) ? 1 : 0") == 0);
+    ret = eval(ctx, "'use strict'; o.x = 1");
+    assert(JS_IsException(ret));
+    ret = JS_GetException(ctx);
+    assert(JS_IsError(ret));
+    JS_FreeValue(ctx, ret);
+    assert(eval_int(ctx, "'use strict'; try { o[0] = 1; 0 } catch (e) { e instanceof TypeError ? 1 : 2 }") == 1);
+    /* a proxy's refusal is unchanged: silent when sloppy, a TypeError when strict */
+    assert(eval_int(ctx, "var p = new Proxy({}, { set() { return false } }); p.x = 1; 1") == 1);
+    assert(eval_int(ctx, "'use strict'; try { p.x = 1; 0 } catch (e) { e instanceof TypeError ? 1 : 2 }") == 1);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     cfunctions();
@@ -2253,6 +2331,8 @@ int main(void)
     resize_external_array_buffer();
     transfer_default_managed_array_buffer();
     get_class_name();
+    timezone_offset_func();
+    exotic_set_refusal_throws_in_strict_code();
     object_from();
     add_intrinsic_bigint();
     new_typed_array();
